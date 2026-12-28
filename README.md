@@ -92,11 +92,14 @@ Walking down the tree compares the current data with places that are more and mo
 `max` and `ultra` look for the cheapest sequence of blocks, like the shortest route on a map. Positions are cities, blocks are roads, and the length of a road is its cost in bits:
 
 1. Pack the chunk in `fast` mode and count the bytes in each rANS stream. A frequent byte is cheap, a rare one is expensive.
-2. Go through the data in windows of 16384 units. At each position try DATA, RUN, DIFF, COPY with the previous distance and every COPY from the tree, also shortened ones. Keep only the cheapest way to reach each position.
+2. Go through the data in windows of 16384 units. At each position try DATA, DIFF, COPY with one of the two remembered distances and every COPY from the tree, also shortened ones. Keep only the cheapest way to reach each position.
 3. Read the best route backwards and write its blocks.
+4. Count the bytes just written and update the costs, so they follow the data. Older counts slowly fade.
 
 A copy of 64 units or more is taken at once without trying shorter ones. Positions that are not cheaper to reach than the next one are skipped; `max` also skips those that are up to 2 bits cheaper.
 
 ### 5. Shorten the bytes
 
 With `-r` the parts of the blocks go to separate streams, and each stream is packed with rANS in portions of 65536 bytes. The exact layout is in the specification, and `rans.hpp` explains how rANS works. If a chunk does not get smaller, it is stored unchanged.
+
+New units go to one stream or to 16, chosen by the same byte of the previous unit. Neighbouring pixels and sound samples are similar, so each of the 16 streams holds bytes close to each other. The encoder estimates both sizes and picks the smaller one; small chunks usually keep one stream, because every stream needs its own table.

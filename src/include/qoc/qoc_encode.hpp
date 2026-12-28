@@ -328,6 +328,22 @@ struct Block {
     size_t count = 0, distance = 0;
 };
 
+// Ile mniej więcej bajtów zajmie ciąg po skróceniu? `counts` mówi, ile razy występuje każdy bajt.
+using Counts = std::array<std::uint32_t, 256>;
+inline double packedSize(const Counts& counts) {
+    const double all = std::accumulate(counts.begin(), counts.end(), 0.0);
+    double bits = 0, table = 53;  // mapa bajtów, stany początkowe i rozmiary
+    for (const auto count : counts)
+        if (count > 0) bits += count * std::log2(all / count), table += 1 + (count * 32 > all);
+    return std::min(all, bits / 8 + table);
+}
+
+// Gotowa zawartość chunka.
+struct Packed {
+    Bytes content;
+    bool splitFresh = false;
+};
+
 // Zapisuje kolejne bloki chunka. `Fixed` to wielkość jednostki znana już przy
 // kompilacji (szybszy kod) albo 0.
 template <size_t Fixed>
@@ -337,20 +353,24 @@ public:
 
     size_t position() const { return pos_; }
     size_t lastDistance() const { return lastDistance_; }  // odległość z poprzedniego COPY
+    size_t secondDistance() const { return secondDistance_; }  // i jeszcze wcześniejsza, inna
     size_t pendingData() const { return pos_ - dataStart_; }  // jednostki, które czekają na blok DATA
     const std::array<Bytes, partCount>& parts() const { return parts_; }
+    const Bytes& neighbours() const { return neighbours_; }  // dla każdego bajtu z Fresh: ten sam bajt poprzedniej jednostki
 
     void skip(size_t count) { pos_ += count; }  // te jednostki zapisze DATA
 
     void write(const Block& block) {
         writeData();
-        if (block.tag == Run) putCount(Run, block.count, 31);
-        if (block.tag == Copy) {
+        if (block.tag == Copy && block.distance != lastDistance_ && block.distance == secondDistance_) {
+            putCount(Copy2, block.count, 31);
+            std::swap(lastDistance_, secondDistance_);
+        } else if (block.tag == Copy) {
             const size_t bytes = block.distance == lastDistance_ ? 0 : distanceBytes(block.distance);
             const size_t d = block.distance - 1;
             putCount(Copy | bytes << 5, block.count, 31);
             for (size_t i = 0; i < bytes; ++i) put(to(distancePart(bytes, i)), d >> (8 * i) & 255, 1);
-            lastDistance_ = block.distance;
+            if (bytes > 0) secondDistance_ = std::exchange(lastDistance_, block.distance);
         }
         if (block.tag == Diff) {
             putCount(Diff | (block.distance != 1) << 4, block.count, 15);
@@ -364,12 +384,35 @@ public:
         dataStart_ = pos_;
     }
 
-    Bytes finish() {
+    Packed finish() {
         writeData();
-        append(to(Fresh), in_.subspan(pos_ * unit()));  // reszta, gdy chunk nie dzieli się przez jednostkę
-        if (!rans_) return std::move(parts_[0]);
-        Bytes packed;
-        for (const Bytes& part : parts_) rans::pack(part, packed);
+        putFresh(pos_ * unit(), in_.size() - pos_ * unit());  // reszta, gdy chunk nie dzieli się przez jednostkę
+        if (!rans_) return {std::move(parts_[0])};
+        Packed packed;
+        for (size_t p = 0; p < Fresh; ++p) rans::pack(parts_[p], packed.content);
+
+        // Nowe jednostki: jeden ciąg czy 16? Policz bajty w kolejnych kawałkach i wybierz krótszy zapis.
+        // Porcja z 16 ciągów obejmuje dłuższy kawałek danych, dlatego liczymy je co 8 zwykłych porcji.
+        const Bytes& fresh = parts_[Fresh];
+        double together = 0, split = 0;
+        std::array<Counts, freshKinds> counts{};
+        Counts all{};
+        for (size_t i = 0; i < fresh.size(); ++i) {
+            ++all[fresh[i]];
+            ++counts[kindOf(neighbours_[i])][fresh[i]];
+            const bool last = i + 1 == fresh.size();
+            if (last || (i + 1) % rans::portionSize == 0) together += packedSize(std::exchange(all, {}));
+            if (last || (i + 1) % (8 * rans::portionSize) == 0)
+                for (Counts& kind : counts) split += packedSize(std::exchange(kind, {}));
+        }
+        packed.splitFresh = split < together;
+        if (!packed.splitFresh) {
+            rans::pack(fresh, packed.content);
+            return packed;
+        }
+        std::array<Bytes, freshKinds> kinds;
+        for (size_t i = 0; i < fresh.size(); ++i) kinds[kindOf(neighbours_[i])].push_back(fresh[i]);
+        for (const Bytes& kind : kinds) rans::pack(kind, packed.content);
         return packed;
     }
 
@@ -383,12 +426,19 @@ private:
         afterData_ = false;
         if (count > field) put(to(Extra), count - field - 1, 1);
     }
+    void putFresh(size_t start, size_t size) {
+        append(to(Fresh), in_.subspan(start, size));
+        if (!rans_) return;
+        const size_t missing = start < unit() ? std::min(size, unit() - start) : 0;  // pierwsza jednostka nie ma sąsiada
+        neighbours_.resize(neighbours_.size() + missing);
+        if (size > missing) append(neighbours_, in_.subspan(start + missing - unit(), size - missing));
+    }
     void writeData() {
         while (dataStart_ < pos_) {
             const size_t n = std::min(pos_ - dataStart_, maxData);
             put(to(afterData_ ? TagsAfterData : Tags), Data | (n - 1), 1);
             afterData_ = true;
-            append(to(Fresh), in_.subspan(dataStart_ * unit(), n * unit()));
+            putFresh(dataStart_ * unit(), n * unit());
             dataStart_ += n;
         }
     }
@@ -397,7 +447,8 @@ private:
     size_t unit_;
     bool rans_;
     std::array<Bytes, partCount> parts_;
-    size_t pos_ = 0, dataStart_ = 0, lastDistance_ = 1;
+    Bytes neighbours_;
+    size_t pos_ = 0, dataStart_ = 0, lastDistance_ = 1, secondDistance_ = 1;
     bool afterData_ = false;
 };
 
@@ -418,7 +469,7 @@ void planGreedy(View in, size_t anyUnit, size_t diffStep, bool strong, BlockWrit
     auto countSimilar = [&](size_t pos, size_t step) {
         size_t n = 0;
         while (n < maxDiffCount && pos + n < total && isSimilar(data + (pos + n) * unit, step * unit, unit)
-               && countEqual(pos + n, 1, 2) < 2) ++n;  // powtórzenia zostaw dla RUN
+               && countEqual(pos + n, 1, 2) < 2) ++n;  // powtórzenia zostaw dla COPY
         return n;
     };
     auto findBlock = [&](size_t pos) {
@@ -432,13 +483,17 @@ void planGreedy(View in, size_t anyUnit, size_t diffStep, bool strong, BlockWrit
         };
         if (pos > 0) {
             const size_t n = countEqual(pos, 1, maxCount);
-            offer(Run, n, 1 + (n >= 32));
+            offer(Copy, n, 1 + (out.lastDistance() != 1 && out.secondDistance() != 1) + (n >= 32), 1);
             if (n >= 20) return best;  // tak dobre, że nie szukamy dalej
         }
         if (pos >= out.lastDistance()) {
             const size_t n = countEqual(pos, out.lastDistance(), maxCount);
             offer(Copy, n, 1 + (n >= 32), out.lastDistance());
             if (!strong && bestSaved >= 6) return best;
+        }
+        if (pos >= out.secondDistance()) {
+            const size_t n = countEqual(pos, out.secondDistance(), maxCount);
+            offer(Copy, n, 1 + (n >= 32), out.secondDistance());
         }
         history.search(pos, [&](size_t distance) {
             // Następne miejsca są coraz dalej, więc wygrać może tylko dłuższa kopia.
@@ -470,28 +525,55 @@ void planGreedy(View in, size_t anyUnit, size_t diffStep, bool strong, BlockWrit
 
 // Ile bitów kosztuje zapisanie każdego bajtu w każdym ciągu? Liczymy w 1/16 bita.
 // Bez rANS zawsze 8 bitów, a z rANS zależy od tego, jak częsty jest dany bajt.
-struct Costs {
-    std::array<std::array<std::uint32_t, 256>, partCount> byte;
-    std::array<std::uint32_t, 16> difference;      // jedna 4-bitowa różnica
+// Częstości poprawiamy na bieżąco: learn() dolicza to, co zapisano od poprzedniego razu.
+class Costs {
+public:
+    std::array<std::array<std::uint32_t, 256>, Fresh + freshKinds> byte;
+    std::array<std::uint32_t, 16> difference;  // jedna 4-bitowa różnica
 
-    Costs() {
+    explicit Costs(bool rans) : rans_(rans) {
         for (auto& part : byte) part.fill(8 * 16);
         difference.fill(4 * 16);
     }
-    explicit Costs(const std::array<Bytes, partCount>& parts) {
-        auto price = [](double count, double all) { return static_cast<std::uint32_t>(16 * std::min(14.0, std::log2(all / count))); };
-        std::array<double, 16> nibbles{};
-        for (size_t p = 0; p < partCount; ++p) {
-            std::array<double, 256> counts;
-            counts.fill(0.3);  // bajt, którego nie było, też może się pojawić
-            for (const Byte b : parts[p]) ++counts[b];
-            const double all = static_cast<double>(parts[p].size()) + 0.3 * 256;
-            for (size_t b = 0; b < 256; ++b) byte[p][b] = price(counts[b], all);
-            if (p == Differences) for (size_t b = 0; b < 256; ++b) nibbles[b & 15] += counts[b], nibbles[b >> 4] += counts[b];
+
+    // Od teraz uczymy się od innego BlockWriter. To, co już wiemy, zostaje.
+    void startAgain() { seen_ = {}; }
+
+    // Zwraca true, gdy koszty się zmieniły.
+    template <size_t Fixed>
+    bool learn(const BlockWriter<Fixed>& writer) {
+        if (!rans_) return false;
+        for (auto& counts : counts_) {
+            // Dawne bajty liczą się coraz mniej, bo dane mogą się zmieniać.
+            const float all = std::accumulate(counts.begin(), counts.end(), 0.0f);
+            if (all > remembered) for (float& count : counts) count *= remembered / all;
         }
-        const double all = std::accumulate(nibbles.begin(), nibbles.end(), 0.0);
-        for (size_t n = 0; n < 16; ++n) difference[n] = price(nibbles[n], all);
+        for (size_t p = 0; p < partCount; ++p) {
+            const Bytes& part = writer.parts()[p];
+            for (size_t i = seen_[p]; i < part.size(); ++i) ++counts_[p < Fresh ? p : Fresh + kindOf(writer.neighbours()[i])][part[i]];
+            seen_[p] = part.size();
+        }
+
+        for (size_t p = 0; p < byte.size(); ++p) setPrices(counts_[p], byte[p]);
+        std::array<float, 16> nibbles{};
+        for (size_t b = 0; b < 256; ++b) nibbles[b & 15] += counts_[Differences][b], nibbles[b >> 4] += counts_[Differences][b];
+        setPrices(nibbles, difference);
+        return true;
     }
+
+private:
+    static constexpr float remembered = 30000;
+
+    template <size_t N>
+    static void setPrices(const std::array<float, N>& counts, std::array<std::uint32_t, N>& prices) {
+        constexpr float never = 0.3f;  // bajt, którego nie było, też może się pojawić
+        const float all = std::log2(std::accumulate(counts.begin(), counts.end(), never * N));
+        for (size_t i = 0; i < N; ++i) prices[i] = static_cast<std::uint32_t>(16 * std::min(14.0f, all - std::log2(counts[i] + never)));
+    }
+
+    bool rans_;
+    std::array<std::array<float, 256>, Fresh + freshKinds> counts_{};
+    std::array<size_t, partCount> seen_{};
 };
 
 // Tryb max i ultra: znajduje najtańszy ciąg bloków, jak najkrótszą drogę na mapie.
@@ -499,7 +581,7 @@ struct Costs {
 //   której długość to jego koszt w bitach. Idziemy od początku i dla każdego miasta
 //   zapamiętujemy najtańszy znany sposób dojścia. Na końcu odczytujemy trasę od tyłu.
 template <size_t Fixed>
-void planBest(View in, size_t anyUnit, size_t diffStep, const Costs& costs, bool useDiff, bool thorough, std::uint32_t average, BlockWriter<Fixed>& out) {
+void planBest(View in, size_t anyUnit, size_t diffStep, Costs costs, bool useDiff, bool thorough, std::uint32_t average, BlockWriter<Fixed>& out) {
     const size_t unit = Fixed ? Fixed : anyUnit;
     const size_t total = in.size() / unit;
     const Byte* data = in.data();
@@ -509,17 +591,20 @@ void planBest(View in, size_t anyUnit, size_t diffStep, const Costs& costs, bool
     const std::uint32_t closeEnough = thorough ? 0 : std::min<std::uint32_t>(2 * 16, average);
 
     // Koszt pierwszego bajtu bloku (i `extra`) dla każdej liczby jednostek, osobno po DATA.
-    using TagCosts = std::array<std::array<std::uint32_t, maxCount + 1>, 7>;  // 0-3: COPY według kk, 4: RUN, 5-6: DIFF
+    using TagCosts = std::array<std::array<std::uint32_t, maxCount + 1>, 7>;  // 0-3: COPY według kk, 4: COPY2, 5-6: DIFF
     std::array<TagCosts, 2> allTagCosts{};
-    for (size_t after = 0; after < 2; ++after)
-        for (size_t kind = 0; kind < 7; ++kind)
-            for (size_t n = 1, field = kind < 5 ? 31 : 15; n <= field + 256; ++n) {
-                const size_t tag = kind < 4 ? Copy | kind << 5 : kind == 4 ? size_t{Run} : Diff | (kind - 5) << 4;
-                allTagCosts[after][kind][n] = costs.byte[after ? TagsAfterData : Tags][tag | std::min(n - 1, field)] + (n > field ? costs.byte[Extra][n - field - 1] : 0);
-            }
+    auto fillTagCosts = [&] {
+        for (size_t after = 0; after < 2; ++after)
+            for (size_t kind = 0; kind < 7; ++kind)
+                for (size_t n = 1, field = kind < 5 ? 31 : 15; n <= field + 256; ++n) {
+                    const size_t tag = kind < 4 ? Copy | kind << 5 : kind == 4 ? size_t{Copy2} : Diff | (kind - 5) << 4;
+                    allTagCosts[after][kind][n] = costs.byte[after ? TagsAfterData : Tags][tag | std::min(n - 1, field)] + (n > field ? costs.byte[Extra][n - field - 1] : 0);
+                }
+    };
+    fillTagCosts();
 
     struct Place {
-        std::uint32_t price, lastDistance, distance;  // najtańsze dojście i ostatni blok na tej drodze
+        std::uint32_t price, lastDistance, secondDistance, distance;  // najtańsze dojście i ostatni blok na tej drodze
         std::uint16_t count;
         Tag tag;
         Byte dataCount;  // ile jednostek ma już otwarty DATA
@@ -533,8 +618,8 @@ void planBest(View in, size_t anyUnit, size_t diffStep, const Costs& costs, bool
 
     while (out.position() < total) {
         const size_t start = out.position(), size = std::min(total - start, window);
-        places.assign(size + 1, {unreached, 0, 0, 0, Data, 0});
-        places[0] = {0, static_cast<std::uint32_t>(out.lastDistance()), 0, 0, Data, static_cast<Byte>(out.pendingData() % maxData)};
+        places.assign(size + 1, {unreached, 0, 0, 0, 0, Data, 0});
+        places[0] = {0, static_cast<std::uint32_t>(out.lastDistance()), static_cast<std::uint32_t>(out.secondDistance()), 0, 0, Data, static_cast<Byte>(out.pendingData() % maxData)};
 
         // Od każdego miejsca: ile jednostek z rzędu nadaje się do DIFF i ile kosztują ich różnice.
         const size_t steps[] = {1, diffStep}, diffKinds = !useDiff ? 0 : diffStep > 1 ? 2 : 1;
@@ -563,7 +648,8 @@ void planBest(View in, size_t anyUnit, size_t diffStep, const Costs& costs, bool
             };
             auto arrive = [&](size_t count, std::uint32_t price, Tag tag, size_t distance, size_t lastDistance, size_t dataCount = 0) {
                 if (price < places[i + count].price)
-                    places[i + count] = {price, static_cast<std::uint32_t>(lastDistance), static_cast<std::uint32_t>(distance),
+                    places[i + count] = {price, static_cast<std::uint32_t>(lastDistance), lastDistance == here.lastDistance ? here.secondDistance : here.lastDistance,
+                                         static_cast<std::uint32_t>(distance),
                                          static_cast<std::uint16_t>(count), tag, static_cast<Byte>(dataCount)};
             };
             size_t longest = 0;
@@ -576,11 +662,13 @@ void planBest(View in, size_t anyUnit, size_t diffStep, const Costs& costs, bool
 
             // DATA z n+1 jednostkami zastępuje DATA z n, więc dopłacamy tylko różnicę.
             std::uint32_t price = here.price + costs.byte[Tags][Data | here.dataCount] - (here.dataCount == 0 ? 0 : costs.byte[Tags][Data | (here.dataCount - 1)]);
-            for (size_t b = 0; b < unit; ++b) price += costs.byte[Fresh][data[pos * unit + b]];
+            for (size_t b = 0; b < unit; ++b) price += costs.byte[Fresh + kindOf(pos > 0 ? data[(pos - 1) * unit + b] : 0)][data[pos * unit + b]];
             arrive(1, price, Data, 0, here.lastDistance, (here.dataCount + 1) % maxData);
 
-            if (pos > 0) arriveAll(1, countEqual(1), 4, here.price, Run, 0, here.lastDistance);
             if (pos >= here.lastDistance) arriveAll(1, countEqual(here.lastDistance), 0, here.price, Copy, here.lastDistance, here.lastDistance);
+
+            if (pos >= here.secondDistance && here.secondDistance != here.lastDistance) arriveAll(1, countEqual(here.secondDistance), 4, here.price, Copy, here.secondDistance, here.secondDistance);
+            if (pos > 0 && here.lastDistance != 1 && here.secondDistance != 1) arriveAll(1, countEqual(1), 1, here.price + costs.byte[Distance1][0], Copy, 1, 1);
 
             if (longest < longEnough) {
                 std::array<size_t, 4> reached;  // jak długą kopię mamy już przy odległości na 1, 2, 3 bajty
@@ -608,11 +696,12 @@ void planBest(View in, size_t anyUnit, size_t diffStep, const Costs& costs, bool
             if (block.tag == Data) out.skip(block.count);
             else out.write(block);
         }
+        if (costs.learn(out)) fillTagCosts();
     }
 }
 
 template <size_t Fixed>
-Bytes encodeBlocks(View in, const Settings& s, const ChunkSettings& c) {
+Packed encodeBlocks(View in, const Settings& s, const ChunkSettings& c) {
     Bytes filtered;
     if (c.filter == Filter::Delta) filtered = deltaForward(in, c.step);
     if (c.filter == Filter::X86) {
@@ -628,7 +717,9 @@ Bytes encodeBlocks(View in, const Settings& s, const ChunkSettings& c) {
     if (!route) return greedy.finish();
 
     // Koszty bajtów z rANS poznajemy z szybkiego pakowania tego samego chunka.
-    Costs costs = s.rans ? Costs(greedy.parts()) : Costs();
+    Costs costs(s.rans);
+    costs.learn(greedy);
+    costs.startAgain();
     BlockWriter<Fixed> best(in, c.unit, s.rans);
     // DIFF jest drogi w liczeniu, więc pomijamy go, gdy szybkie pakowanie prawie go nie użyło.
     const bool useDiff = !s.rans || greedy.parts()[Differences].size() * 200 > in.size();
@@ -640,7 +731,7 @@ Bytes encodeBlocks(View in, const Settings& s, const ChunkSettings& c) {
     return best.finish();
 }
 
-inline Bytes encodeBlocks(View in, const Settings& s, const ChunkSettings& c) {
+inline Packed encodeBlocks(View in, const Settings& s, const ChunkSettings& c) {
     switch (c.unit) {
     case 1: return encodeBlocks<1>(in, s, c);
     case 2: return encodeBlocks<2>(in, s, c);
@@ -698,7 +789,7 @@ inline ChunkSettings chooseSettings(View in, Settings s) {
     };
     std::vector<Candidate> candidates;
     auto measure = [&](View data, const ChunkSettings& c, bool preferred) {
-        const size_t size = encodeBlocks(data, s, c).size();
+        const size_t size = encodeBlocks(data, s, c).content.size();
         return preferred ? size : size + size / 32;  // zmiana musi dać co najmniej 3%
     };
     auto attempt = [&](ChunkSettings c, bool preferred = true) { candidates.push_back({measure(sample, c, preferred), c, preferred}); };
@@ -757,8 +848,8 @@ inline std::vector<Piece> splitIntoChunks(View in, const Settings& s) {
     auto fits = [&](const Piece& piece, const ChunkSettings& other) {
         if (piece.settings == other) return true;
         const Bytes sample = largeSample(dataOf(piece), s.unit, s.level);
-        const size_t own = encodeBlocks(sample, quick, piece.settings).size();
-        return encodeBlocks(sample, quick, other).size() <= own + own / 16 + 100;
+        const size_t own = encodeBlocks(sample, quick, piece.settings).content.size();
+        return encodeBlocks(sample, quick, other).content.size() <= own + own / 16 + 100;
     };
     std::vector<Piece> areas;  // obszary o wspólnych ustawieniach
     for (const Piece& piece : pieces) {
@@ -780,7 +871,7 @@ inline std::vector<Piece> splitIntoChunks(View in, const Settings& s) {
 
 // Chunk gotowy do zapisania, razem z nagłówkiem.
 inline Bytes encodeChunk(View in, const Settings& s, const ChunkSettings& c) {
-    Bytes content = encodeBlocks(in, s, c);
+    auto [content, splitFresh] = encodeBlocks(in, s, c);
     if (content.size() >= in.size()) content = Bytes(in.begin(), in.end());
     Bytes out;
     out.reserve(chunkHeaderSize + content.size());
@@ -788,7 +879,7 @@ inline Bytes encodeChunk(View in, const Settings& s, const ChunkSettings& c) {
     put(out, in.size(), 4);
     put(out, checksum(in), 4);
     put(out, c.unit, 1);
-    put(out, static_cast<Byte>(c.filter), 1);
+    put(out, static_cast<size_t>(c.filter) | splitFresh << 4, 1);
     put(out, c.step, 2);
     append(out, content);
     return out;

@@ -15,7 +15,7 @@
 // Są cztery bloki. Pierwszy bajt mówi, co to za blok i ile obejmuje jednostek:
 //
 //   00nnnnnn   DATA   n+1 nowych jednostek, stoją zaraz dalej
-//   010nnnnn   RUN    powtórz ostatnią jednostkę n+1 razy
+//   010nnnnn   COPY2  jak COPY, ale z przedostatnią odległością; obie zamieniają się potem miejscami
 //   011snnnn   DIFF   n+1 jednostek podobnych do wcześniejszych, po 4 bity na bajt
 //                     s = 0: podobne do poprzedniej, s = 1: do tej sprzed `step` jednostek
 //   1kknnnnn   COPY   skopiuj n+1 jednostek, które były już wcześniej
@@ -39,8 +39,10 @@
 #include <array>
 #include <atomic>
 #include <expected>
+#include <ranges>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include <qoc/bytes.hpp>
 #include <qoc/rans.hpp>
@@ -52,18 +54,24 @@ constexpr size_t headerSize = 12, chunkHeaderSize = 16;
 constexpr size_t maxUnit = 255;
 constexpr size_t maxChunk = 64u << 20;
 
-enum Tag : Byte { Data = 0b00'000000, Run = 0b010'00000, Diff = 0b011'00000, Copy = 0b1'0000000 };
+enum Tag : Byte { Data = 0b00'000000, Copy2 = 0b010'00000, Diff = 0b011'00000, Copy = 0b1'0000000 };
 
 // Rodzaje części bloków, czyli osobne ciągi przy rANS.
 //   Po DATA prawie nigdy nie stoi drugi DATA, więc następny pierwszy bajt łatwiej odgadnąć.
 //   Dlatego ma osobny ciąg. Tak samo osobno idzie każdy bajt odległości każdej wielkości.
-enum Part { Tags, TagsAfterData, Extra, Fresh, Differences, Distance1, Distance2, Distance3 = Distance2 + 2, partCount = Distance3 + 3 };
+enum Part { Tags, TagsAfterData, Extra, Differences, Distance1, Distance2, Distance3 = Distance2 + 2, Fresh = Distance3 + 3, partCount };
 
 // Ciąg dla bajtu numer `i` (od najmłodszego) w odległości zapisanej na `size` bajtach.
 constexpr Part distancePart(size_t size, size_t i) { return Part((size == 1 ? Distance1 : size == 2 ? Distance2 : Distance3) + i); }
 
+// Nowe jednostki z DATA mogą trafić do jednego ciągu albo do 16. Wtedy ciąg wybiera bajt leżący
+// w tym samym miejscu poprzedniej jednostki, a dokładnie jego 4 starsze bity: sąsiednie piksele
+// i próbki dźwięku są podobne, więc w każdym ciągu leżą bajty bliskie sobie i lepiej się skracają.
+constexpr size_t freshKinds = 16;
+constexpr size_t kindOf(Byte neighbour) { return neighbour >> 4; }
+
 constexpr size_t maxData = 64;
-constexpr size_t maxCount = 287;      // RUN, COPY: 32 + extra
+constexpr size_t maxCount = 287;      // COPY, COPY2: 32 + extra
 constexpr size_t maxDiffCount = 271;  // DIFF: 16 + extra
 constexpr size_t maxDistance = 1u << 24;
 
@@ -74,6 +82,7 @@ struct ChunkSettings {
     size_t unit = 1;
     Filter filter = Filter::None;
     size_t step = 1;  // w jednostkach; przy filtrze delta jednostka to zawsze 1 bajt
+    bool splitFresh = false;  // nowe jednostki w 16 ciągach, patrz kindOf
     bool operator==(const ChunkSettings&) const = default;
 };
 
@@ -129,22 +138,32 @@ inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bo
         return true;
     }
 
-    std::array<Bytes, partCount> parts;
-    std::array<Reader, partCount> readers{Reader(in)};
-    if (useRans)
-        for (size_t i = 0; i < partCount; ++i) {
-            if (!rans::unpack(readers[0], parts[i], 2 * out.size())) return false;
-            if (i + 1 == partCount && !readers[0].finished()) return false;
+    const size_t streams = useRans ? Fresh + (c.splitFresh ? freshKinds : 1) : 1;
+    std::array<Bytes, Fresh + freshKinds> parts;
+    std::array<Reader, Fresh + freshKinds> readers{Reader(in)};
+    if (useRans) {
+        Reader packed(in);
+        for (size_t i = 0; i < streams; ++i) {
+            if (!rans::unpack(packed, parts[i], 2 * out.size())) return false;
+            readers[i] = Reader(parts[i]);
         }
-    if (useRans)
-        for (size_t i = 0; i < partCount; ++i) readers[i] = Reader(parts[i]);
+        if (!packed.finished()) return false;
+    }
     auto from = [&](Part part) -> Reader& { return readers[useRans ? part : 0]; };
-    Reader &extra = from(Extra), &fresh = from(Fresh), &differences = from(Differences);
+    Reader &extra = from(Extra), &differences = from(Differences);
 
     const size_t unit = c.unit;
     const size_t end = out.size() - out.size() % unit;
-    size_t lastDistance = 1;  // odległość z poprzedniego COPY
+    size_t lastDistance = 1, secondDistance = 1;  // ostatnia i przedostatnia odległość z COPY
     bool afterData = false;
+
+    auto takeFresh = [&](size_t to, size_t bytes) {
+        if (!c.splitFresh) {
+            std::ranges::copy(from(Fresh).take(bytes), out.begin() + static_cast<std::ptrdiff_t>(to));
+        } else {
+            for (size_t i = to; i < to + bytes; ++i) out[i] = readers[Fresh + kindOf(i >= unit ? out[i - unit] : 0)].byte();
+        }
+    };
 
     for (size_t to = 0; to < end;) {
         const size_t first = from(afterData ? TagsAfterData : Tags).byte();
@@ -160,8 +179,12 @@ inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bo
         if (tag == Diff && (first & 16)) distance = c.step;
         if (tag == Copy) {
             const size_t distanceSize = first >> 5 & 3;
-            if (distanceSize > 0) lastDistance = 1;
+            if (distanceSize > 0) secondDistance = std::exchange(lastDistance, 1);
             for (size_t i = 0; i < distanceSize; ++i) lastDistance += from(distancePart(distanceSize, i)).byte() << (8 * i);
+            distance = lastDistance;
+        }
+        if (tag == Copy2) {
+            std::swap(lastDistance, secondDistance);
             distance = lastDistance;
         }
 
@@ -170,7 +193,7 @@ inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bo
         Byte* target = &out[to];
 
         if (tag == Data) {
-            std::ranges::copy(fresh.take(bytes), target);
+            takeFresh(to, bytes);
         } else if (tag == Diff) {
             const View packed = differences.take((bytes + 1) / 2);
             if (packed.empty()) return false;
@@ -183,10 +206,10 @@ inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bo
         afterData = tag == Data;
         to += bytes;
     }
-    std::ranges::copy(fresh.take(out.size() - end), out.begin() + static_cast<std::ptrdiff_t>(end));
+    takeFresh(end, out.size() - end);
     if (c.filter == Filter::X86) x86Filter(out, false);
     if (c.filter == Filter::Delta) deltaInverse(out, c.step);
-    return std::ranges::all_of(readers, [](const Reader& r) { return r.finished(); });
+    return std::ranges::all_of(readers | std::views::take(streams), [](const Reader& r) { return r.finished(); });
 }
 
 // Czy dane zaczynają się jak plik QOC: znaki "qoc" i flagi, z których używamy tylko dwóch bitów?
@@ -243,10 +266,11 @@ inline std::expected<File, std::string_view> open(View in) {
         const auto sum = static_cast<std::uint32_t>(reader.number(4));
         ChunkSettings c;
         c.unit = reader.byte();
-        const size_t filter = reader.byte();
+        const size_t filterByte = reader.byte(), filter = filterByte & 15;
         c.filter = static_cast<Filter>(filter);
+        c.splitFresh = filterByte & 16;
         c.step = reader.number(2);
-        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 2 || c.step == 0) return std::unexpected("plik jest uszkodzony (nagłówek chunka)");
+        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 2 || filterByte > 31 || (c.splitFresh && !file.rans) || c.step == 0) return std::unexpected("plik jest uszkodzony (nagłówek chunka)");
         file.chunks.push_back({start, chunkSize, sum, c, reader.take(bytes)});
         start += chunkSize;
     }
