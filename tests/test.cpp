@@ -118,7 +118,7 @@ void testLinked() {
     for (const size_t chunk : {3000, 65536, 100000})
         for (const auto level : {qoc::Level::High, qoc::Level::Max})
             for (const size_t unit : {1, 3, 200})
-                for (int filter = -1; filter < 6; ++filter)
+                for (int filter = -1; filter < 7; ++filter)
                     for (const unsigned threads : {1u, 7u}) {
                         qoc::Settings s;
                         s.chunk = chunk;
@@ -152,12 +152,12 @@ void testLinked() {
 // Every filter must be reversible, also on data full of bytes that look like processor instructions.
 void testFilters() {
     std::mt19937 rng(5);
-    const qoc::Byte codes[] = {0xE8, 0xE9, 0x0F, 0x80, 0x8F, 0x48, 0x4F, 0x8B, 0x8D, 0x05, 0x3D, 0x00, 0xFF, 0x01};
+    const qoc::Byte codes[] = {0xE8, 0xE9, 0x0F, 0x80, 0x8F, 0x48, 0x4F, 0x8B, 0x8D, 0x05, 0x3D, 0x00, 0xFF, 0x01, 0x94, 0x97, 0x90, 0xB0, 0xF0};
     for (int k = 0; k < 20000; ++k) {
         qoc::Bytes data(rng() % 70);
         for (auto& b : data) b = codes[rng() % std::size(codes)];
         const size_t unit = 3 + rng() % 2;
-        const qoc::ChunkSettings all[] = {{1, qoc::Filter::X86}, {1, qoc::Filter::Delta, 1 + rng() % 9}, {unit, qoc::Filter::UnitByte, 1, rng() % unit},
+        const qoc::ChunkSettings all[] = {{1, qoc::Filter::X86}, {1, qoc::Filter::Arm64}, {1, qoc::Filter::Delta, 1 + rng() % 9}, {unit, qoc::Filter::UnitByte, 1, rng() % unit},
                                           {unit, qoc::Filter::UnitByteStep, 1 + rng() % 9, rng() % unit}, {2, qoc::Filter::Predict16, 2 + 2 * (rng() % 3), rng() % 2}};
         for (const auto& c : all) {
             qoc::Bytes room;
@@ -201,6 +201,10 @@ void testEncryption() {
         qoc::Bytes parts = qoc::encrypt(big, password, 3, cheap);
         expect(qoc::decrypt(parts, password, 2) == big, "file size in encryption");
         if (size < 2 * qoc::cryptPart) continue;
+        // The last part is cut off and the size in the header is corrected to match.
+        qoc::Bytes shorter(parts.begin(), parts.end() - static_cast<std::ptrdiff_t>((size - 1) % qoc::cryptPart + 1 + qoc::sealSize));
+        qoc::store(&shorter[4], static_cast<std::uint64_t>((size - 1) / qoc::cryptPart * qoc::cryptPart));
+        expect(!qoc::decrypt(shorter, password), "file without its last part accepted");
         const auto first = parts.begin() + qoc::encryptedHeaderSize, second = first + static_cast<std::ptrdiff_t>(qoc::cryptPart + qoc::sealSize);
         std::swap_ranges(first, second, second);
         expect(!qoc::decrypt(parts, password), "swapped parts accepted");
@@ -227,7 +231,7 @@ int main(int argc, char** argv) {
         qoc::Settings s;
         s.unit = r(3) ? unit : 1;
         s.forceUnit = r(2) == 1;
-        if (r(2)) s.filter = static_cast<qoc::Filter>(r(6));
+        if (r(2)) s.filter = static_cast<qoc::Filter>(r(7));
         s.chunk = chunks[r(4)];
         s.level = static_cast<qoc::Level>(r(4));
         s.threads = static_cast<unsigned>(1 + r(3));

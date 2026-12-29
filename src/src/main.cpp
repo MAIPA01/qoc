@@ -35,7 +35,8 @@ constexpr const char* help =
     "  -u, --unit 4           default unit in bytes, 1-255 (normally 1);\n"
     "                         a chunk uses another one only if it clearly helps\n"
     "  -U, --force-unit 4     exactly this unit in every chunk\n"
-    "  -x, --x86              always the filter for programs\n"
+    "  -x, --x86              always the filter for x86 programs\n"
+    "  -a, --arm              always the filter for 64-bit ARM programs\n"
     "  -d, --delta            always the delta filter, helps with tables for example\n"
     "  -F, --no-filter        never use a filter\n"
     "\n"
@@ -140,7 +141,7 @@ Options parseOptions(const std::vector<std::string>& args) {
             return args[i];
         };
         auto setFilter = [&](qoc::Filter filter) {
-            if (s.filter && *s.filter != filter) fail("only one of these can be chosen: --x86, --delta, --no-filter");
+            if (s.filter && *s.filter != filter) fail("only one of these can be chosen: --x86, --arm, --delta, --no-filter");
             s.filter = filter;
         };
 
@@ -159,6 +160,7 @@ Options parseOptions(const std::vector<std::string>& args) {
         else if (is("-u", "--unit")) s.unit = parseNumber(value(), 1, qoc::maxUnit);
         else if (is("-U", "--force-unit")) s.unit = parseNumber(value(), 1, qoc::maxUnit), s.forceUnit = true;
         else if (is("-x", "--x86")) setFilter(qoc::Filter::X86);
+        else if (is("-a", "--arm")) setFilter(qoc::Filter::Arm64);
         else if (is("-d", "--delta")) setFilter(qoc::Filter::Delta);
         else if (is("-F", "--no-filter")) setFilter(qoc::Filter::None);
         else fail("unknown option: " + option);

@@ -9,7 +9,7 @@
 //     size   how much data the chunk holds
 //     unit   the size of a unit, that is how many bytes we count as one (1..255)
 //     filter a change made to the data before packing: none, x86, delta, unit byte, unit byte and step,
-//            16-bit prediction. The format does not know what the data is; a filter is only an operation on bytes
+//            16-bit prediction, ARM64. The format does not know what the data is; a filter is only an operation on bytes
 //     step   how far back a similar unit lies, for example the width of an image
 //   If the content has as many bytes as the data, it is the data itself, unchanged.
 //
@@ -76,7 +76,7 @@ constexpr size_t maxCount = 287;      // COPY, COPY2: 32 + extra
 constexpr size_t maxDiffCount = 271;  // DIFF: 16 + extra
 constexpr size_t maxDistance = ~std::uint32_t{0};
 
-enum class Filter : Byte { None, X86, Delta, UnitByte, UnitByteStep, Predict16 };
+enum class Filter : Byte { None, X86, Delta, UnitByte, UnitByteStep, Predict16, Arm64 };
 
 // The settings of one chunk, stored in its header.
 struct ChunkSettings {
@@ -127,6 +127,22 @@ inline void x86Filter(std::span<Byte> data, bool forward) {
                 if (jump >> 24 == 0x00 || jump >> 24 == 0xFF) store(&data[i], static_cast<std::uint32_t>(static_cast<std::int32_t>(changed) >> 7));
                 next = i + 4;  // always, so that both directions hit the same places
             }
+        }
+    }
+}
+
+// The same for 64-bit ARM programs. Every instruction there has 4 bytes. Two of them hold the distance to
+// their target: BL (a call) counts it in instructions, ADRP (an address) in pages of 4096 bytes.
+inline void arm64Filter(std::span<Byte> data, bool forward) {
+    for (size_t i = 0; i + 4 <= data.size(); i += 4) {
+        const auto code = load<std::uint32_t>(&data[i]);
+        if (code >> 26 == 0b100101) {  // BL: the distance is in the low 26 bits
+            const auto there = static_cast<std::uint32_t>(i / 4);
+            store(&data[i], (code & 0xFC000000) | ((forward ? code + there : code - there) & 0x03FFFFFF));
+        } else if ((code & 0x9F000000) == 0x90000000) {  // ADRP: 2 low bits of the distance are in bits 29-30, 19 high ones in bits 5-23
+            const auto page = static_cast<std::uint32_t>(i / 4096);
+            const std::uint32_t distance = (code >> 29 & 3) | (code >> 5 & 0x7FFFF) << 2, changed = forward ? distance + page : distance - page;
+            store(&data[i], (code & 0x9F00001F) | (changed & 3) << 29 | (changed >> 2 & 0x7FFFF) << 5);
         }
     }
 }
@@ -429,6 +445,7 @@ inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, si
 
 inline void undoFilter(std::span<Byte> data, const ChunkSettings& c) {
     if (c.filter == Filter::X86) x86Filter(data, false);
+    if (c.filter == Filter::Arm64) arm64Filter(data, false);
     if (c.filter == Filter::Delta) deltaInverse(data, c.step);
     if (c.filter == Filter::UnitByteStep) stepFilter(data, c.step * c.unit, false);
     if (c.filter == Filter::UnitByte || c.filter == Filter::UnitByteStep) unitByteFilter(data, c.unit, c.phase, false);
@@ -512,7 +529,7 @@ inline std::expected<File, std::string_view> open(View in) {
         c.step = reader.number(2);
         const bool unitByte = c.filter == Filter::UnitByte || c.filter == Filter::UnitByteStep;
         const bool phaseOk = unitByte ? (c.unit == 3 || c.unit == 4) && c.phase < c.unit : c.filter == Filter::Predict16 ? c.phase < 2 && c.step % 2 == 0 : c.phase == 0;
-        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 5 || flags > 3 || !phaseOk || (c.linked && file.chunks.empty()) || c.step == 0) return std::unexpected("the file is damaged (chunk header)");
+        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 6 || flags > 3 || !phaseOk || (c.linked && file.chunks.empty()) || c.step == 0) return std::unexpected("the file is damaged (chunk header)");
         file.chunks.push_back({start, chunkSize, sum, c, reader.take(bytes)});
         start += chunkSize;
     }

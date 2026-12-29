@@ -20,7 +20,7 @@ Choose something else for:
 - **Files that are already compressed**: JPG, PNG, MP4, MP3, ZIP. QOC cannot make them noticeably smaller. The same goes for game textures in BC formats and Ogg sound; we have not measured those yet.
 - **Text, source code and ordinary folders.** zstd makes smaller files here, and its quicker modes also unpack faster.
 - **Only photos or only music.** A format made for one kind of data wins, for example FLAC for music.
-- **Many tiny files packed one by one.** Pack them together as a folder instead.
+- **Many tiny files packed one by one.** Below 4 KB zstd makes smaller files. Pack them together as a folder instead.
 - **Data larger than your memory.** The program keeps the whole input and the whole result in memory.
 - **Important backups.** The format is new, may still change, and only this program can read it.
 
@@ -102,7 +102,7 @@ The data is cut into pieces of 1 MB (2 MB in `fast` and `high`). For each piece 
 1. Take a small sample: 4 slices of 8 KB, spread evenly over the piece.
 2. Pack the sample in `fast` mode with units of 1, 2, 3, 4 and 8 bytes.
 3. Look for a step: test distances of up to 8192 units and count how often a unit differs only slightly from the one that far back. In an image this finds the pixel above.
-4. Try the step, the x86 filter and the delta filter. The delta stride is the distance of 1 to 64 bytes with the smallest average difference; the step found above is tried as well.
+4. Try the step, the filters for x86 and 64-bit ARM programs, and the delta filter. The delta stride is the distance of 1 to 64 bytes with the smallest average difference; the step found above is tried as well.
 5. If the best unit is 3 or 4 bytes, try the unit byte filter: subtract one byte of each unit from the two next to it, and then also the unit one step back. If delta with an even stride wins, try 16-bit prediction, which guesses each number from the two before it.
 6. If the best results are close, compare up to 3 of them again on a larger sample: 8 slices of 32 KB (16 KB in `fast`).
 

@@ -859,6 +859,7 @@ inline View filterChunk(View in, const ChunkSettings& c, Bytes& room) {
     } else {
         room = Bytes(in.begin(), in.end());
         if (c.filter == Filter::X86) x86Filter(room, true);
+        if (c.filter == Filter::Arm64) arm64Filter(room, true);
         if (c.filter == Filter::UnitByte || c.filter == Filter::UnitByteStep) unitByteFilter(room, c.unit, c.phase, true);
         if (c.filter == Filter::UnitByteStep) stepFilter(room, c.step * c.unit, true);
         if (c.filter == Filter::Predict16) predict16Filter(room, c.step, c.phase, true);
@@ -970,12 +971,13 @@ inline Choice chooseSettings(View in, Settings s) {
             if (unit != s.unit) attempt({unit}, false);
 
     const size_t unit = std::ranges::min_element(candidates, {}, &Candidate::size)->settings.unit, step = findStep(in, unit);
-    auto allowed = [&](Filter filter) { return s.filter ? *s.filter == filter : filter == Filter::None || filter == Filter::X86 || !s.forceUnit; };
+    auto allowed = [&](Filter filter) { return s.filter ? *s.filter == filter : filter == Filter::None || filter == Filter::X86 || filter == Filter::Arm64 || !s.forceUnit; };
     if (!allowed(Filter::None)) candidates.clear();  // a forced filter: the attempts so far do not count
     const bool forced = s.filter.has_value();
     if (allowed(Filter::None) && step > 1) attempt({unit, Filter::None, step});
     if (allowed(Filter::X86)) attempt({unit, Filter::X86, 1}, forced);
     if (allowed(Filter::X86) && forced && step > 1) attempt({unit, Filter::X86, step});
+    if (allowed(Filter::Arm64)) attempt({unit, Filter::Arm64, 1}, forced);
     if (allowed(Filter::Delta)) {
         attempt({1, Filter::Delta, findStride(sample)}, forced);
         if (step > 1 && step * unit < 65536) attempt({1, Filter::Delta, step * unit}, forced);

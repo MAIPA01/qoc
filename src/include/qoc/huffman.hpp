@@ -27,17 +27,21 @@
 //
 // FOUR PARTS
 //   A portion is divided into 4 pieces, each with bits of its own. The processor can then read them
-//   at the same time instead of waiting to learn where the next code starts.
+//   at the same time instead of waiting to learn where the next code starts. A portion shorter than
+//   1024 bytes is a single piece, because it is quick to read anyway and this way it takes less space.
 //
 // IN THE FILE
-//   the size of the data (4 bytes), then portions of 65536 bytes of data (the last one is shorter).
+//   the size of the data (see putShort), then portions of 65536 bytes of data (the last one is shorter).
 //   Every portion has its own codes and starts with a byte that tells its kind:
 //
 //     0  unchanged:  the bytes themselves
 //     1  one byte:   this byte, repeated for the whole portion
-//     2  Huffman:    a map of 32 bytes: bit b%8 of byte b/8 tells whether byte b occurs
+//     2  Huffman:    a map in two steps. Bytes are taken in groups of 8: 0-7, 8-15 and so on.
+//                      4 bytes: bit g%8 of byte g/8 tells whether group g has any byte that occurs
+//                      1 byte for each such group: bit k tells whether its byte number k occurs
 //                    the code length of every byte that occurs, 4 bits each (low half first)
-//                    the sizes of the four parts (2 bytes each), then the parts
+//                    the sizes of the four parts (2 bytes each), then the parts;
+//                      a portion shorter than 1024 bytes has one part and no sizes
 
 #pragma once
 #include <algorithm>
@@ -51,6 +55,7 @@ namespace qoc::huffman {
 constexpr size_t longest = 11;  // the longest code, in bits
 constexpr size_t places = 1 << longest;
 constexpr size_t portionSize = 65536;
+constexpr size_t shortPortion = 1024;  // shorter ones have one part instead of four
 
 enum Kind : Byte { Unchanged, OneByte, Shortened };
 
@@ -116,26 +121,34 @@ inline void packPortion(View in, Bytes& out) {
     std::array<std::uint32_t, 256> code;
     shareOut(lengths, [&](size_t b, size_t place, size_t) { code[b] = static_cast<std::uint32_t>(place >> (longest - lengths[b])); });
 
-    Bytes body(32, 0);
-    size_t present = 0;
+    Bytes body(4, 0);
+    for (size_t group = 0; group < 32; ++group) {
+        size_t present = 0;
+        for (size_t k = 0; k < 8; ++k) present |= size_t{lengths[8 * group + k] > 0} << k;
+        if (present == 0) continue;
+        body[group / 8] |= static_cast<Byte>(1 << group % 8);
+        body.push_back(static_cast<Byte>(present));
+    }
+    size_t number = 0;
     for (size_t b = 0; b < 256; ++b) {
         if (lengths[b] == 0) continue;
-        body[b / 8] |= static_cast<Byte>(1 << (b % 8));
-        if (present++ % 2 == 0) body.push_back(lengths[b]);
+        if (number++ % 2 == 0) body.push_back(lengths[b]);
         else body.back() |= static_cast<Byte>(lengths[b] << 4);
     }
     const size_t sizes = body.size();
-    body.resize(sizes + 8);
-    for (size_t part = 0; part < 4; ++part) {
+    const size_t parts = in.size() < shortPortion ? 1 : 4;
+    if (parts == 4) body.resize(sizes + 8);
+    for (size_t part = 0; part < parts; ++part) {
         const size_t before = body.size();
         std::uint64_t bits = 0;  // bits waiting to be written
         size_t waiting = 0;
-        for (const Byte b : in.subspan(partStart(in.size(), part), partStart(in.size(), part + 1) - partStart(in.size(), part))) {
+        const size_t start = partStart(in.size(), part), end = parts == 1 ? in.size() : partStart(in.size(), part + 1);
+        for (const Byte b : in.subspan(start, end - start)) {
             bits = bits << lengths[b] | code[b];
             for (waiting += lengths[b]; waiting >= 8; waiting -= 8) body.push_back(static_cast<Byte>(bits >> (waiting - 8)));
         }
         if (waiting > 0) body.push_back(static_cast<Byte>(bits << (8 - waiting)));
-        store(&body[sizes + 2 * part], static_cast<std::uint16_t>(body.size() - before));
+        if (parts == 4) store(&body[sizes + 2 * part], static_cast<std::uint16_t>(body.size() - before));
     }
 
     const bool shorter = body.size() < in.size();
@@ -155,8 +168,9 @@ inline bool unpackPortion(Reader& in, std::span<Byte> out) {
     }
     if (kind != Shortened) return false;
 
-    const View present = in.take(32);
-    if (in.failed) return false;
+    const size_t groups = in.number(4);
+    std::array<size_t, 32> present{};
+    for (size_t group = 0; group < 32; ++group) if (groups >> group & 1) present[group] = in.byte();
     Lengths lengths{};
     size_t pair = 0, number = 0;
     for (size_t b = 0; b < 256; ++b) {
@@ -168,6 +182,22 @@ inline bool unpackPortion(Reader& in, std::span<Byte> out) {
     struct Place { Byte length, byte; };
     std::array<Place, places> table;
     if (shareOut(lengths, [&](size_t b, size_t place, size_t count) { std::fill_n(&table[place], count, Place{lengths[b], static_cast<Byte>(b)}); }) != places) return false;
+
+    // Reads one code. Past the end there are only zeros.
+    auto readOne = [&](View bits, size_t& read) {
+        size_t next = 0;
+        for (size_t k = 0; k < 3; ++k) next = next << 8 | (read / 8 + k < bits.size() ? bits[read / 8 + k] : 0);
+        const Place place = table[next >> (24 - longest - read % 8) & (places - 1)];
+        read += place.length;
+        return static_cast<Byte>(place.byte);
+    };
+    if (out.size() < shortPortion) {
+        size_t read = 0;
+        const View bits = in.rest();
+        for (Byte& to : out) to = readOne(bits, read);
+        in.take((read + 7) / 8);
+        return !in.failed;
+    }
 
     std::array<size_t, 4> sizes, read{};  // read: how many bits of each part have been read
     for (auto& size : sizes) size = in.number(2);
@@ -203,30 +233,24 @@ inline bool unpackPortion(Reader& in, std::span<Byte> out) {
         }
         read = {read0, read1, read2, read3};
     }
-    // The rest one code at a time. Past the end of a part there are only zeros.
+    // The rest one code at a time.
     for (size_t part = 0; part < 4; ++part) {
         const size_t end = partStart(out.size(), part + 1);
-        for (size_t i = partStart(out.size(), part) + done; i < end; ++i) {
-            size_t next = 0;
-            for (size_t k = 0; k < 3; ++k) next = next << 8 | (read[part] / 8 + k < sizes[part] ? bits[part][read[part] / 8 + k] : 0);
-            const Place place = table[next >> (24 - longest - read[part] % 8) & (places - 1)];
-            out[i] = place.byte;
-            read[part] += place.length;
-        }
+        for (size_t i = partStart(out.size(), part) + done; i < end; ++i) out[i] = readOne(bits[part], read[part]);
         if ((read[part] + 7) / 8 != sizes[part]) return false;  // everything has to be used up
     }
     return true;
 }
 
 inline void pack(View in, Bytes& out) {
-    put(out, in.size(), 4);
+    putShort(out, in.size());
     for (size_t i = 0; i < in.size(); i += portionSize) packPortion(in.subspan(i, std::min(portionSize, in.size() - i)), out);
 }
 
 // Leaves `spare` zeros after the unpacked data, so that reading blocks can take bytes without checking.
 constexpr size_t spare = 64;
 inline bool unpack(Reader& in, Bytes& out, size_t maxSize) {
-    const size_t size = in.number(4);
+    const size_t size = in.shortNumber();
     if (in.failed || size > maxSize) return false;
     out.resize(size + spare);
     std::fill_n(out.begin() + static_cast<std::ptrdiff_t>(size), spare, Byte{0});

@@ -38,6 +38,13 @@ inline void put(Bytes& out, std::uint64_t value, int bytes) {
     for (int i = 0; i < bytes; ++i) out.push_back(static_cast<Byte>(value >> (8 * i)));
 }
 
+// A number of any length: 7 bits per byte, starting with the lowest. The highest bit of a byte
+// tells that another one follows. Small numbers take only one byte.
+inline void putShort(Bytes& out, std::uint64_t value) {
+    for (; value >= 128; value >>= 7) out.push_back(static_cast<Byte>(value % 128 + 128));
+    out.push_back(static_cast<Byte>(value));
+}
+
 inline void append(Bytes& out, View data) { out.insert(out.end(), data.begin(), data.end()); }
 
 template <class T>
@@ -110,6 +117,7 @@ public:
 
     bool failed = false;
 
+    View rest() const { return {at_, end_}; }  // everything not read yet
     size_t left() const { return static_cast<size_t>(end_ - at_); }
     bool finished() const { return !failed && left() == 0; }
 
@@ -132,6 +140,17 @@ public:
         std::uint64_t value = 0;
         for (int i = 0; i < bytes; ++i) value |= std::uint64_t{byte()} << (8 * i);
         return value;
+    }
+
+    std::uint64_t shortNumber() {  // see putShort
+        std::uint64_t value = 0;
+        for (int shift = 0; shift < 64; shift += 7) {
+            const std::uint64_t part = byte();
+            value |= (part & 127) << shift;
+            if (part < 128) return value;
+        }
+        failed = true;
+        return 0;
     }
 
 private:

@@ -66,8 +66,8 @@ inline void fillRandom(std::span<Byte> out) {
 
 class Cipher {
 public:
-    // `header` is part of every seal, so it cannot be changed either.
-    Cipher(View header, const Secret& password) : header_(header.begin(), header.end()) {
+    // `header` is the header of the encrypted file.
+    Cipher(View header, const Secret& password) {
         Reader reader(header.subspan(12));
         const View salt = reader.take(saltSize);
         const auto memory = static_cast<std::uint32_t>(reader.number(4)), passes = static_cast<std::uint32_t>(reader.number(4));
@@ -81,21 +81,22 @@ public:
     ~Cipher() { crypto_wipe(key_.data(), key_.size()); }
 
     // `out` has sealSize more bytes than `in`.
-    void lock(size_t part, View in, std::span<Byte> out) const {
-        crypto_aead_lock(out.data(), &out[in.size()], key_.data(), nonce(part).data(), header_.data(), header_.size(), in.data(), in.size());
+    void lock(size_t part, bool last, View in, std::span<Byte> out) const {
+        crypto_aead_lock(out.data(), &out[in.size()], key_.data(), nonce(part, last).data(), nullptr, 0, in.data(), in.size());
     }
-    bool unlock(size_t part, View in, std::span<Byte> out) const {
-        return crypto_aead_unlock(out.data(), &in[out.size()], key_.data(), nonce(part).data(), header_.data(), header_.size(), in.data(), out.size()) == 0;
+    bool unlock(size_t part, bool last, View in, std::span<Byte> out) const {
+        return crypto_aead_unlock(out.data(), &in[out.size()], key_.data(), nonce(part, last).data(), nullptr, 0, in.data(), out.size()) == 0;
     }
 
 private:
     // The key is different in every file, so it is enough that part numbers do not repeat.
-    static std::array<Byte, 24> nonce(size_t part) {
+    // The last part is marked, so that nobody can cut off the end of a file unnoticed.
+    static std::array<Byte, 24> nonce(size_t part, bool last) {
         std::array<Byte, 24> result{};
         for (size_t i = 0; i < 8; ++i) result[i] = static_cast<Byte>(std::uint64_t{part} >> (8 * i));
+        result[8] = last;
         return result;
     }
-    Bytes header_;
     std::array<Byte, 32> key_{};
 };
 
@@ -114,7 +115,7 @@ inline Bytes encrypt(View file, const Secret& password, unsigned threads = 0, Ke
     out.resize(static_cast<size_t>(encryptedSize(file.size())));
     inParallel(parts, threads, [&](size_t i) {
         const View part = file.subspan(i * cryptPart, std::min(cryptPart, file.size() - i * cryptPart));
-        cipher.lock(i, part, std::span(out).subspan(encryptedHeaderSize + i * (cryptPart + sealSize), part.size() + sealSize));
+        cipher.lock(i, i + 1 == parts, part, std::span(out).subspan(encryptedHeaderSize + i * (cryptPart + sealSize), part.size() + sealSize));
     });
     return out;
 }
@@ -131,9 +132,10 @@ inline std::expected<Bytes, std::string_view> decrypt(View in, const Secret& pas
     const Cipher cipher(in.first(encryptedHeaderSize), password);
     Bytes out(static_cast<size_t>(size));
     std::atomic<bool> ok = true;
-    inParallel((out.size() + cryptPart - 1) / cryptPart, threads, [&](size_t i) {
+    const size_t parts = (out.size() + cryptPart - 1) / cryptPart;
+    inParallel(parts, threads, [&](size_t i) {
         const auto part = std::span(out).subspan(i * cryptPart, std::min(cryptPart, out.size() - i * cryptPart));
-        if (!cipher.unlock(i, in.subspan(encryptedHeaderSize + i * (cryptPart + sealSize), part.size() + sealSize), part)) ok = false;
+        if (!cipher.unlock(i, i + 1 == parts, in.subspan(encryptedHeaderSize + i * (cryptPart + sealSize), part.size() + sealSize), part)) ok = false;
     });
     // We do not know which one is true, because both cases look the same from outside.
     if (!ok) return std::unexpected("wrong password, or the file was changed");
