@@ -172,14 +172,12 @@ private:
 // dla kilku sąsiednich miejsc naraz, po jednym kroku na zmianę: gdy jedno czeka, liczą się inne.
 class Tree {
 public:
-    static constexpr size_t maxDepth = 24;
     struct Match {
         std::uint32_t distance, bytes;  // jak daleko wstecz i ile bajtów się zgadza
     };
 
-    // `depth`: ile najwyżej kroków w dół robi jedno szukanie.
-    Tree(View in, size_t unit, size_t depth)
-        : in_(in), unit_(unit), depth_(depth), recent_(in, unit, 3, 1 << 14, none), roots_(in, unit, 4, std::bit_ceil(std::clamp<size_t>(in.size() / unit, 1 << 10, 1 << 20)), none), children_(in.size() / unit, {none, none}) {}
+    Tree(View in, size_t unit)
+        : in_(in), unit_(unit), recent_(in, unit, 3, 1 << 14, none), roots_(in, unit, 4, std::bit_ceil(std::clamp<size_t>(in.size() / unit, 1 << 10, 1 << 20)), none), children_(in.size() / unit, {none, none}) {}
 
     // Coraz dłuższe kopie dla `pos`. Kolejne wywołania muszą iść do przodu.
     std::span<const Match> search(size_t pos) {
@@ -191,6 +189,7 @@ public:
 
 private:
     static constexpr std::uint32_t none = ~std::uint32_t{0};
+    static constexpr size_t depth = 24;  // ile najwyżej kroków w dół robi jedno szukanie
     static constexpr size_t together = 32, beforeCopyEnd = 4;
     static constexpr size_t compared = 64;  // tyle jednostek ustala porządek w drzewie
 
@@ -201,7 +200,7 @@ private:
         std::uint32_t old;                   // z tym miejscem porównamy się w następnym kroku
         std::array<std::uint32_t*, 2> link;  // tu podepniemy następne miejsce: [0] większe, [1] mniejsze
         std::array<size_t, 2> same;          // tyle bajtów na pewno zgadza się w każdej z tych gałęzi
-        std::array<Match, maxDepth + 1> matches;
+        std::array<Match, depth + 1> matches;
     };
 
     bool canSearch(size_t pos) const { return pos < children_.size() && pos * unit_ + 8 <= in_.size(); }
@@ -271,7 +270,7 @@ private:
 
     // Jeden krok w dół drzewa. Zwraca false, gdy szukanie się skończyło.
     bool step(Walk& walk) {
-        if (walk.old == none || walk.steps++ == depth_) {
+        if (walk.old == none || walk.steps++ == depth) {
             *walk.link[0] = *walk.link[1] = none;
             return false;
         }
@@ -294,7 +293,7 @@ private:
     }
 
     View in_;
-    size_t unit_, depth_;
+    size_t unit_;
     LastPlaces recent_, roots_;  // trzy i cztery takie same bajty
     std::vector<std::array<std::uint32_t, 2>> children_;
     std::array<Walk, together> walks_;
@@ -687,7 +686,11 @@ void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, boo
     const size_t unit = Fixed ? Fixed : anyUnit, before = segment.before / unit;
     const size_t total = in.size() / unit;
     const Byte* data = in.data();
-    Tree tree(in, unit, thorough ? Tree::maxDepth : 10);
+    // Tryb ultra szuka drzewem: znajduje prawie wszystko, ale trwa to długo. Trybowi max wystarczają tabele z trybu high.
+    std::optional<Tree> tree;
+    std::optional<History> history;
+    if (thorough) tree.emplace(in, unit);
+    else history.emplace(in, unit, true);
 
     // Miejsce droższe od następnego tylko o tyle też pomijamy: najwyżej 2 bity i nie więcej niż koszt jednej jednostki.
     const std::uint32_t closeEnough = thorough ? 0 : std::min<std::uint32_t>(2 * 16, average);
@@ -714,6 +717,7 @@ void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, boo
     constexpr size_t window = 1 << 14;  // tyle miejsc liczymy naraz
     constexpr size_t longEnough = 64;   // takiej kopii nie próbujemy skracać
     constexpr std::uint32_t unreached = ~std::uint32_t{0};
+    constexpr std::uint32_t startPrice = 1000;  // nie 0, bo dłuższy DATA może być tańszy, a cena bez znaku nie może spaść poniżej zera
     std::vector<Place> places;
     std::array<std::vector<std::uint32_t>, 2> similar, differenceCost;  // dla kroku 1 i `diffStep`
     std::vector<Block> route;
@@ -721,7 +725,7 @@ void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, boo
     while (out.position() < total) {
         const size_t start = out.position(), size = std::min(total - start, window);
         places.assign(size + 1, {unreached, 0, 0, 0, 0, Data, 0});
-        places[0] = {0, static_cast<std::uint32_t>(out.lastDistance()), static_cast<std::uint32_t>(out.secondDistance()), 0, 0, Data, static_cast<Byte>(out.pendingData() % maxData)};
+        places[0] = {startPrice, static_cast<std::uint32_t>(out.lastDistance()), static_cast<std::uint32_t>(out.secondDistance()), 0, 0, Data, static_cast<Byte>(out.pendingData() % maxData)};
 
         // Od każdego miejsca: ile jednostek z rzędu nadaje się do DIFF i ile kosztują ich różnice.
         const size_t steps[] = {1, diffStep}, diffKinds = !useDiff ? 0 : diffStep > 1 ? 2 : 1;
@@ -787,11 +791,23 @@ void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, boo
             if (longest < longEnough) {
                 std::array<size_t, 4> reached;  // jak długą kopię mamy już przy odległości na 1, 2, 3 bajty
                 reached.fill(unitsFor(3, unit) - 1);
-                for (const auto [distance, same] : tree.search(pos)) {
-                    const size_t n = std::min(same / unit, limit), bytes = distanceBytes(distance);
-                    if (distance > maxDistance || n <= reached[bytes]) continue;
+                auto offer = [&](size_t distance, size_t n) {
+                    const size_t bytes = distanceBytes(distance);
+                    if (distance > maxDistance || n <= reached[bytes]) return;
                     arriveAll(reached[bytes] + 1, n, bytes, here.price + distancePrice(distance, bytes), Copy, distance, distance);
                     for (size_t k = bytes; k < 4; ++k) reached[k] = std::max(reached[k], n);
+                };
+                if (tree) {
+                    for (const auto [distance, bytes] : tree->search(pos)) offer(distance, std::min(bytes / unit, limit));
+                } else {
+                    history->search(pos, [&](size_t distance) {
+                        // Najpierw szybki test: czy zgadza się jednostka, o którą kopia ma być dłuższa?
+                        const size_t next = reached[distanceBytes(distance)];
+                        if (next >= limit) return false;
+                        const Byte* now = data + (pos + next) * unit;
+                        if (*now == *(now - distance * unit)) offer(distance, countEqual(distance));
+                        return longest < longEnough;  // czy szukać dalej
+                    });
                 }
             }
             for (size_t k = 0; k < diffKinds; ++k) {

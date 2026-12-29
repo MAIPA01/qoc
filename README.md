@@ -100,8 +100,8 @@ Except in `fast`, chunks are linked: a chunk may copy from the chunks before it,
 |---|---|
 | `fast` | one hash table that remembers the last place with the same first bytes; takes growing steps when nothing matches |
 | `high` | tables for the first 3, 4 and 8 bytes, plus links to up to 16 older places; also takes growing steps, but later than `fast` |
-| `max` | a binary tree sorted by content, up to 10 steps deep |
-| `ultra` | the same tree, up to 24 steps deep |
+| `max` | the same tables as `high`; what makes it better is how it chooses the blocks (step 4) |
+| `ultra` | a binary tree sorted by content, up to 24 steps deep |
 
 These searches only look inside one chunk. Long repeats from earlier chunks are found by a separate, very fast pass over all linked chunks. It remembers about every fourth place, chosen by content instead of position, so two copies of the same data always share remembered places. In a folder, files are sorted by extension, which puts similar data close together.
 
@@ -114,7 +114,7 @@ Walking down the tree compares the current data with places that are more and mo
 `max` and `ultra` look for the cheapest sequence of blocks, like the shortest route on a map. Positions are cities, blocks are roads, and the length of a road is its cost in bits:
 
 1. Pack the chunk in `fast` mode and count the bytes in each rANS stream. A frequent byte is cheap, a rare one is expensive.
-2. Go through the data in windows of 16384 units. At each position try DATA, DIFF, COPY with one of the two remembered distances and every COPY from the tree, also shortened ones. Keep only the cheapest way to reach each position.
+2. Go through the data in windows of 16384 units. At each position try DATA, DIFF, COPY with one of the two remembered distances and every COPY the search finds, also shortened ones. Keep only the cheapest way to reach each position.
 3. Read the best route backwards and write its blocks.
 4. Count the bytes just written and update the costs, so they follow the data. Older counts slowly fade.
 
@@ -124,7 +124,27 @@ A copy of 64 units or more is taken at once without trying shorter ones. Positio
 
 With `-r` the parts of the blocks go to separate streams, and each stream is packed with rANS in portions of 65536 bytes. The exact layout is in the specification, and `rans.hpp` explains how rANS works. If a chunk does not get smaller, it is stored unchanged.
 
-New units go to one stream or to 16, chosen by the same byte of the previous unit. Neighbouring pixels and sound samples are similar, so each of the 16 streams holds bytes close to each other. The encoder estimates both sizes and picks the smaller one; small chunks usually keep one stream, because every stream needs its own table.
+New units go to one stream or to 16, chosen by the same byte of the previous unit. Neighbouring pixels and sound samples are similar, so each of the 16 streams holds bytes close to each other. The encoder estimates both sizes and picks the smaller one; small chunks usually keep one stream, because every stream needs its own table. Reading from 16 streams is slower, so `fast` and `high` use them only when they save at least 5% of these bytes.
+
+### How it compares with other programs
+
+Nine test inputs together: code, a program, records, photos, music, raw video and three folders. One thread, folders packed with `tar` for the programs that need it.
+
+| Program | Packed size | Packing | Unpacking |
+|---|---|---|---|
+| lz4 -9 | 47.7% | 31 MB/s | 919 MB/s |
+| zstd -3 | 38.9% | 203 MB/s | 801 MB/s |
+| zstd -9 | 34.7% | 55 MB/s | 756 MB/s |
+| zstd -19 --long=27 | 30.1% | 2.3 MB/s | 510 MB/s |
+| brotli -9 | 31.6% | 3.7 MB/s | 282 MB/s |
+| xz -6 | 28.0% | 2.0 MB/s | 68 MB/s |
+| RAR solid | 26.5% | 5.8 MB/s | 179 MB/s |
+| **qoc fast** | 32.4% | 57 MB/s | 250 MB/s |
+| **qoc high** | 27.1% | 27 MB/s | 289 MB/s |
+| **qoc max** | 25.8% | 10 MB/s | 279 MB/s |
+| **qoc ultra** | 25.1% | 5.7 MB/s | 275 MB/s |
+
+The advantage comes from raw pixels, sound, video and records. For code and ordinary folders zstd is better: `zstd -19` makes smaller files (17.0% against 19.8% for `qoc high` on code) and unpacks faster. A format made for one kind of data also wins: FLAC packs the test music to 33%, `qoc high` to 45%.
 
 ### Where the time goes
 
@@ -132,12 +152,12 @@ Share of the packing time, measured on a folder with Python code, libraries and 
 
 | Step | `fast` | `high` | `max` | `ultra` |
 |---|---|---|---|---|
-| Choose the settings | 24% | 14% | 11% | 7% |
-| Find repeats and choose the blocks | 55% | 70% | 84% | 89% |
-| of which: walking down the tree | – | – | 52% | 53% |
-| Find distant repeats | – | 7% | 2% | 2% |
-| rANS | 14% | 5% | 2% | 1% |
-| Everything else | 7% | 4% | 2% | 1% |
+| Choose the settings | 24% | 14% | 14% | 7% |
+| Find repeats and choose the blocks | 55% | 70% | 75% | 89% |
+| of which: walking down the tree | – | – | – | 53% |
+| Find distant repeats | – | 7% | 4% | 2% |
+| rANS | 14% | 5% | 3% | 1% |
+| Everything else | 7% | 4% | 4% | 1% |
 
 ### What makes the file small
 
@@ -145,11 +165,11 @@ How many percentage points the packed size grows in `high` with `-r` when one el
 
 | Element | Code | Program | Photos | Music (WAV) | Raw video | Folder |
 |---|---|---|---|---|---|---|
-| Size with everything | 19.8% | 34.9% | 50.8% | 44.8% | 21.0% | 30.2% |
+| Size with everything | 19.8% | 35.0% | 50.8% | 44.8% | 21.0% | 30.5% |
 | rANS | +4.4 | +7.9 | +14.2 | +13.6 | +4.9 | +5.6 |
 | Filters | 0 | +5.7 | +4.6 | +32.5 | 0 | 0 |
 | Linked chunks | +0.5 | +0.3 | 0 | 0 | +8.4 | +1.6 |
-| 16 streams for new units | +0.1 | +1.0 | +3.4 | +2.9 | +0.8 | +0.3 |
+| 16 streams for new units | +0.1 | +0.9 | +3.4 | +2.9 | +0.8 | 0 |
 | DIFF | 0 | 0 | +3.1 | +0.8 | +0.8 | 0 |
 | COPY2 | +0.1 | +0.4 | 0 | 0 | +0.3 | +0.4 |
 
