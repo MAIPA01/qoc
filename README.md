@@ -1,0 +1,102 @@
+# QOC – Quite OK Compression
+
+Prosty i szybki format bezstratnej kompresji dowolnych danych, wzorowany na QOI. C++23, bez zewnętrznych bibliotek.
+
+To wersja testowa. Format może się jeszcze zmienić, więc nie trzymaj w nim jedynej kopii ważnych plików.
+
+## Budowanie
+
+Potrzebny jest CMake 3.21, Ninja i Clang 19 albo nowszy.
+
+    cmake --preset release
+    cmake --build --preset release
+    ctest --preset release
+
+Program powstaje jako `build/release/src/qoc`. Wersję do debugowania daje preset `debug`, a trafia ona do `build/debug`.
+
+Gdy `clang++` w systemie jest starszy niż 19, podaj nazwę nowszego: `cmake --preset release -DCMAKE_CXX_COMPILER=clang++-19`.
+
+Działa też GCC 14: `cmake -B build/gcc -DCMAKE_CXX_COMPILER=g++-14`. Sprawdzone na Linuksie, w Windows jeszcze nie.
+
+## Użycie
+
+    qoc compress   zdjecia zdjecia.qoc            # folder albo plik; krócej: c
+    qoc compress   plik plik.qoc -r               # szybko
+    qoc compress   plik plik.qoc -r -m ultra      # najmniejszy wynik, najwolniej
+    qoc list       zdjecia.qoc                    # krócej: l
+    qoc decompress zdjecia.qoc gdzie              # krócej: d
+    qoc decompress zdjecia.qoc gdzie -f zdjecia/kot.png
+
+Tryby od najszybszego: `fast`, `high`, `max`, `ultra`. Wszystkie opcje: `qoc --help`.
+
+## Pliki
+
+| Plik | Co zawiera |
+|---|---|
+| `src/include/qoc/qoc.hpp` | format i rozpakowanie, czytaj od tego |
+| `src/include/qoc/qoc_encode.hpp` | pakowanie |
+| `src/include/qoc/qoc_archive.hpp` | foldery |
+| `src/include/qoc/rans.hpp` | skracanie bajtów, z dokładnym opisem |
+| `src/include/qoc/bytes.hpp` | czytanie i pisanie liczb, suma kontrolna |
+| `src/src/main.cpp` | program `qoc` |
+| `tests/test.cpp` | testy; `qoc_test 30000` robi więcej losowych prób |
+| `docs/` | specyfikacja po polsku i angielsku, logo |
+
+## We własnym programie
+
+    #include <qoc/qoc_encode.hpp>
+
+    qoc::Settings s;
+    s.rans = true;
+    qoc::Bytes packed = qoc::encode(data, s);
+
+    auto data = qoc::decode(packed);   // std::expected: dane albo opis błędu
+
+Do samego rozpakowania wystarczy `qoc/qoc.hpp`. W CMake: `target_link_libraries(program PRIVATE qoc::qoc)`.
+
+## How our encoder works
+
+The file format is described in the [specification](docs/qoc-specification-en.pdf). It tells you how to read a file, but not how to make a small one. This section explains the choices our encoder makes. None of them are part of the format: any encoder that writes valid blocks is fine, and every file is decoded the same way. The code is in `src/include/qoc/qoc_encode.hpp`.
+
+### 1. Choose the settings
+
+The data is cut into pieces of 1 MB (2 MB in `fast`). For each piece the encoder looks for the best unit, filter and step:
+
+1. Take a small sample: 4 slices of 8 KB, spread evenly over the piece.
+2. Pack the sample in `fast` mode with units of 1, 2, 3, 4 and 8 bytes.
+3. Look for a step: test distances of up to 8192 units and count how often a unit differs only slightly from the one that far back. In an image this finds the pixel above.
+4. Try the step, the x86 filter and the delta filter. The delta stride is the distance of 1 to 64 bytes with the smallest average difference; the step found above is tried as well.
+5. If the best results are close, compare up to 3 of them again on a larger sample: 8 slices of 32 KB (16 KB in `fast`).
+
+Anything other than the default unit without a filter must win by at least 3%, because samples can mislead.
+
+### 2. Split into chunks
+
+A new chunk cannot refer to earlier data, so splitting has a price. A piece joins the previous area if that area's settings are at most about 6% worse for it than its own. Areas larger than the chunk limit are then split into equal parts, so that all threads get the same amount of work. The limit is 4 MB, or 8 MB for `ultra` and folders.
+
+### 3. Find repeats
+
+| Mode | How it searches |
+|---|---|
+| `fast` | one hash table that remembers the last place with the same first bytes; takes growing steps when nothing matches |
+| `high` | tables for the first 3, 4 and 8 bytes, plus links to up to 16 older places |
+| `max` | a binary tree sorted by content, up to 10 steps deep |
+| `ultra` | the same tree, up to 24 steps deep |
+
+Walking down the tree compares the current data with places that are more and more similar, so long matches are found in a few steps. Most of that time is spent waiting for memory. The encoder therefore runs 32 searches at once and advances them in turn. Two searches in the same tree never overlap.
+
+### 4. Choose the blocks
+
+`fast` and `high` are greedy: at each position they take the block that saves the most bytes. A block that interrupts DATA must save one more byte, because DATA has to start again afterwards.
+
+`max` and `ultra` look for the cheapest sequence of blocks, like the shortest route on a map. Positions are cities, blocks are roads, and the length of a road is its cost in bits:
+
+1. Pack the chunk in `fast` mode and count the bytes in each rANS stream. A frequent byte is cheap, a rare one is expensive.
+2. Go through the data in windows of 16384 units. At each position try DATA, RUN, DIFF, COPY with the previous distance and every COPY from the tree, also shortened ones. Keep only the cheapest way to reach each position.
+3. Read the best route backwards and write its blocks.
+
+A copy of 64 units or more is taken at once without trying shorter ones. Positions that are not cheaper to reach than the next one are skipped; `max` also skips those that are up to 2 bits cheaper.
+
+### 5. Shorten the bytes
+
+With `-r` the parts of the blocks go to separate streams, and each stream is packed with rANS in portions of 65536 bytes. The exact layout is in the specification, and `rans.hpp` explains how rANS works. If a chunk does not get smaller, it is stored unchanged.

@@ -1,0 +1,288 @@
+// QOC - Quite OK Compression
+//
+// Dokładny opis formatu: qoc-specification.pdf. W skrócie:
+//
+//   plik = nagłówek (12 bajtów) + chunki
+//
+//   Dane dzielimy na niezależne chunki. Każdy może mieć inną wielkość, bo nowy zaczyna
+//   się tam, gdzie zmienia się rodzaj danych. Chunk ma własny nagłówek (16 bajtów):
+//     size   ile danych jest w chunku
+//     unit   wielkość jednostki, czyli po ile bajtów liczymy (1..255)
+//     filter przekształcenie danych przed pakowaniem: brak, x86 (programy), delta (tabele)
+//     step   krok: jak daleko wstecz leży podobna jednostka, np. szerokość obrazka
+//   Jeśli zawartość ma tyle samo bajtów co dane, to są to dane bez zmian.
+//
+// Są cztery bloki. Pierwszy bajt mówi, co to za blok i ile obejmuje jednostek:
+//
+//   00nnnnnn   DATA   n+1 nowych jednostek, stoją zaraz dalej
+//   010nnnnn   RUN    powtórz ostatnią jednostkę n+1 razy
+//   011snnnn   DIFF   n+1 jednostek podobnych do wcześniejszych, po 4 bity na bajt
+//                     s = 0: podobne do poprzedniej, s = 1: do tej sprzed `step` jednostek
+//   1kknnnnn   COPY   skopiuj n+1 jednostek, które były już wcześniej
+//                     kk to liczba bajtów odległości: 1, 2 albo 3
+//                     kk = 0: odległość taka sama jak w poprzednim COPY
+//
+// Gdy n ma same jedynki, za pierwszym bajtem stoi jeszcze bajt `extra` i dodaje się go do
+// liczby jednostek. Przy krótszych blokach tego bajtu nie ma.
+//
+// Części bloków trafiają do pliku na jeden z dwóch sposobów:
+//   bez rANS   wszystkie po kolei, do jednego ciągu bajtów (najszybciej)
+//   z rANS     każdy rodzaj części do osobnego ciągu, a każdy ciąg jest potem skracany.
+//              Osobno, bo np. pierwsze bajty bloków są podobne do siebie, a nie do danych.
+//
+// W tym pliku jest format i rozpakowanie:   qoc::decode(plik)
+// Pakowanie jest w qoc_encode.hpp:          qoc::encode(dane, ustawienia)
+// Foldery są w qoc_archive.hpp. Folder to też zwykłe dane: lista plików i ich treść.
+
+#pragma once
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <expected>
+#include <string_view>
+#include <thread>
+
+#include <qoc/bytes.hpp>
+#include <qoc/rans.hpp>
+
+namespace qoc {
+
+constexpr std::string_view magic = "qoc";
+constexpr size_t headerSize = 12, chunkHeaderSize = 16;
+constexpr size_t maxUnit = 255;
+constexpr size_t maxChunk = 64u << 20;
+
+enum Tag : Byte { Data = 0b00'000000, Run = 0b010'00000, Diff = 0b011'00000, Copy = 0b1'0000000 };
+
+// Rodzaje części bloków, czyli osobne ciągi przy rANS.
+//   Po DATA prawie nigdy nie stoi drugi DATA, więc następny pierwszy bajt łatwiej odgadnąć.
+//   Dlatego ma osobny ciąg. Tak samo osobno idzie każdy bajt odległości każdej wielkości.
+enum Part { Tags, TagsAfterData, Extra, Fresh, Differences, Distance1, Distance2, Distance3 = Distance2 + 2, partCount = Distance3 + 3 };
+
+// Ciąg dla bajtu numer `i` (od najmłodszego) w odległości zapisanej na `size` bajtach.
+constexpr Part distancePart(size_t size, size_t i) { return Part((size == 1 ? Distance1 : size == 2 ? Distance2 : Distance3) + i); }
+
+constexpr size_t maxData = 64;
+constexpr size_t maxCount = 287;      // RUN, COPY: 32 + extra
+constexpr size_t maxDiffCount = 271;  // DIFF: 16 + extra
+constexpr size_t maxDistance = 1u << 24;
+
+enum class Filter : Byte { None, X86, Delta };
+
+// Ustawienia jednego chunka, zapisane w jego nagłówku.
+struct ChunkSettings {
+    size_t unit = 1;
+    Filter filter = Filter::None;
+    size_t step = 1;  // w jednostkach; przy filtrze delta jednostka to zawsze 1 bajt
+    bool operator==(const ChunkSettings&) const = default;
+};
+
+// Filtr x86. W programach rozkazy skoku E8 i E9 podają odległość do celu, więc skoki
+// z różnych miejsc do tej samej funkcji mają różne liczby. Po dodaniu pozycji wszystkie
+// podają to samo miejsce i COPY może je skopiować. Inne dane filtr prawie zawsze omija,
+// bo zmienia tylko liczby, których najstarszy bajt to 00 albo FF.
+inline void x86Filter(std::span<Byte> data, bool forward) {
+    for (size_t i = 0; i + 5 <= data.size();) {
+        if ((data[i] & 0xFE) != 0xE8) {
+            ++i;
+            continue;
+        }
+        const auto jump = load<std::uint32_t>(&data[i + 1]);
+        if (jump >> 24 == 0x00 || jump >> 24 == 0xFF) {
+            const auto position = static_cast<std::uint32_t>(i);
+            auto changed = (forward ? jump + position : jump - position) & 0x01FFFFFF;
+            if (changed >> 24) changed |= 0xFF000000;
+            for (int b = 0; b < 4; ++b) data[i + 1 + b] = static_cast<Byte>(changed >> (8 * b));
+        }
+        i += 5;
+    }
+}
+
+// Filtr delta. Dla tabel, dźwięku i innych danych, w których co `step` bajtów powtarza się
+// ten sam układ. Każdy bajt zamienia na różnicę względem bajtu sprzed `step` bajtów, a
+// potem układa obok siebie wszystkie pierwsze bajty rekordów, wszystkie drugie i tak dalej.
+//   rekordy  10 5 | 11 5 | 12 6     różnice  10 5 | 1 0 | 1 1     wynik  10 1 1  5 0 1
+inline void deltaInverse(std::span<Byte> data, size_t step) {
+    const Bytes in(data.begin(), data.end());
+    size_t from = 0;
+    for (size_t column = 0; column < step; ++column) {
+        Byte value = 0;
+        for (size_t i = column; i < data.size(); i += step) data[i] = value = static_cast<Byte>(value + in[from++]);
+    }
+}
+
+// Wykonuje job(0), job(1), ... job(count-1), rozdzielając je między wątki.
+inline void inParallel(size_t count, unsigned threads, auto&& job) {
+    if (threads == 0) threads = std::max(1u, std::thread::hardware_concurrency());
+    std::atomic<size_t> next = 0;
+    auto work = [&] { for (size_t i; (i = next++) < count;) job(i); };
+    std::vector<std::thread> helpers;
+    for (size_t i = 1; i < std::min<size_t>(threads, count); ++i) helpers.emplace_back(work);
+    work();
+    for (auto& helper : helpers) helper.join();
+}
+
+// Odtwarza jeden chunk. Zwraca false, gdy zawartość nie ma sensu.
+inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bool useRans) {
+    if (in.size() == out.size()) {
+        std::ranges::copy(in, out.begin());
+        return true;
+    }
+
+    std::array<Bytes, partCount> parts;
+    std::array<Reader, partCount> readers{Reader(in)};
+    if (useRans)
+        for (size_t i = 0; i < partCount; ++i) {
+            if (!rans::unpack(readers[0], parts[i], 2 * out.size())) return false;
+            if (i + 1 == partCount && !readers[0].finished()) return false;
+        }
+    if (useRans)
+        for (size_t i = 0; i < partCount; ++i) readers[i] = Reader(parts[i]);
+    auto from = [&](Part part) -> Reader& { return readers[useRans ? part : 0]; };
+    Reader &extra = from(Extra), &fresh = from(Fresh), &differences = from(Differences);
+
+    const size_t unit = c.unit;
+    const size_t end = out.size() - out.size() % unit;
+    size_t lastDistance = 1;  // odległość z poprzedniego COPY
+    bool afterData = false;
+
+    for (size_t to = 0; to < end;) {
+        const size_t first = from(afterData ? TagsAfterData : Tags).byte();
+        const Tag tag = first >= 128 ? Copy : first < 64 ? Data : Tag(first & 0b111'00000);
+
+        size_t count = (first & 63) + 1;  // ile jednostek
+        if (tag != Data) {
+            const size_t field = tag == Diff ? 15 : 31;
+            count = (first & field) + 1;
+            if (count > field) count += extra.byte();
+        }
+        size_t distance = 1;  // skąd kopiować: ile jednostek wstecz
+        if (tag == Diff && (first & 16)) distance = c.step;
+        if (tag == Copy) {
+            const size_t distanceSize = first >> 5 & 3;
+            if (distanceSize > 0) lastDistance = 1;
+            for (size_t i = 0; i < distanceSize; ++i) lastDistance += from(distancePart(distanceSize, i)).byte() << (8 * i);
+            distance = lastDistance;
+        }
+
+        const size_t bytes = count * unit, back = distance * unit;
+        if (bytes > end - to || (tag != Data && back > to)) return false;
+        Byte* target = &out[to];
+
+        if (tag == Data) {
+            std::ranges::copy(fresh.take(bytes), target);
+        } else if (tag == Diff) {
+            const View packed = differences.take((bytes + 1) / 2);
+            if (packed.empty()) return false;
+            for (size_t i = 0; i < bytes; ++i) target[i] = static_cast<Byte>((target - back)[i] + (packed[i / 2] >> (i % 2 * 4) & 15) - 8);
+        } else if (back >= bytes) {
+            std::copy_n(target - back, bytes, target);
+        } else {
+            for (size_t i = 0; i < bytes; ++i) target[i] = (target - back)[i];
+        }
+        afterData = tag == Data;
+        to += bytes;
+    }
+    std::ranges::copy(fresh.take(out.size() - end), out.begin() + static_cast<std::ptrdiff_t>(end));
+    if (c.filter == Filter::X86) x86Filter(out, false);
+    if (c.filter == Filter::Delta) deltaInverse(out, c.step);
+    return std::ranges::all_of(readers, [](const Reader& r) { return r.finished(); });
+}
+
+// Czy dane zaczynają się jak plik QOC: znaki "qoc" i flagi, z których używamy tylko dwóch bitów?
+inline bool hasHeader(View in) {
+    return in.size() >= headerSize && std::equal(magic.begin(), magic.end(), in.begin()) && in[magic.size()] <= 3;
+}
+
+// Czy to cały plik QOC, czy tylko jego początek? Pliki innego rodzaju uznaje za całe.
+inline bool isWhole(View in) {
+    const size_t start = std::min(in.size(), magic.size());
+    if (in.size() >= headerSize ? !hasHeader(in) : !std::equal(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(start), magic.begin())) return true;
+    Reader reader(in);
+    reader.take(magic.size() + 1);
+    const std::uint64_t size = reader.number(8);
+    for (std::uint64_t done = 0; done < size && !reader.failed;) {
+        const size_t bytes = reader.number(4), chunk = reader.number(4);
+        reader.take(8);
+        reader.take(bytes);
+        if (chunk == 0 && !reader.failed) return true;  // uszkodzony, a nie urwany: błąd zgłosi open()
+        done += chunk;
+    }
+    return !reader.failed;
+}
+
+// Otwarty plik QOC: nagłówek i spis chunków, jeszcze spakowanych.
+struct File {
+    struct Chunk {
+        std::uint64_t start;  // gdzie w danych się zaczyna
+        size_t size;          // ile ma danych
+        std::uint32_t sum;
+        ChunkSettings settings;
+        View content;
+    };
+    bool rans = false;
+    bool archive = false;  // dane to folder, patrz qoc_archive.hpp
+    std::uint64_t size = 0;  // po rozpakowaniu
+    std::vector<Chunk> chunks;
+};
+
+inline std::expected<File, std::string_view> open(View in) {
+    if (in.size() < headerSize || !std::equal(magic.begin(), magic.end(), in.begin())) return std::unexpected("to nie jest plik QOC");
+    if (!hasHeader(in)) return std::unexpected("plik zrobiła inna wersja QOC albo jest uszkodzony (flagi)");
+
+    Reader reader(in.subspan(magic.size()));
+    File file;
+    const size_t flags = reader.byte();
+    file.rans = flags & 1;
+    file.archive = flags & 2;
+    file.size = reader.number(8);
+
+    std::uint64_t start = 0;
+    while (reader.left() > 0 && !reader.failed) {
+        const size_t bytes = reader.number(4), chunkSize = reader.number(4);
+        const auto sum = static_cast<std::uint32_t>(reader.number(4));
+        ChunkSettings c;
+        c.unit = reader.byte();
+        const size_t filter = reader.byte();
+        c.filter = static_cast<Filter>(filter);
+        c.step = reader.number(2);
+        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 2 || c.step == 0) return std::unexpected("plik jest uszkodzony (nagłówek chunka)");
+        file.chunks.push_back({start, chunkSize, sum, c, reader.take(bytes)});
+        start += chunkSize;
+    }
+    if (reader.failed) return std::unexpected("plik jest urwany");
+    if (start != file.size) return std::unexpected("plik jest urwany albo uszkodzony (wielkość danych)");
+    return file;
+}
+
+// Rozpakowuje `length` bajtów danych od miejsca `begin`. Rusza tylko te chunki, w których leżą.
+inline std::expected<Bytes, std::string_view> decodeRange(const File& file, std::uint64_t begin, std::uint64_t length, unsigned threads = 0) {
+    if (begin > file.size || length > file.size - begin) return std::unexpected("plik jest uszkodzony (miejsce poza danymi)");
+    if (length == 0) return Bytes{};
+    // Ostatni chunk, który zaczyna się przed `begin` lub dokładnie tam, i ostatni potrzebny.
+    auto chunkAt = [&](std::uint64_t place) {
+        return static_cast<size_t>(std::ranges::upper_bound(file.chunks, place, {}, &File::Chunk::start) - file.chunks.begin()) - 1;
+    };
+    const size_t first = chunkAt(begin), last = chunkAt(begin + length - 1);
+    const std::uint64_t start = file.chunks[first].start;
+
+    Bytes out(file.chunks[last].start + file.chunks[last].size - start);
+    std::atomic<bool> ok = true;
+    inParallel(last - first + 1, threads, [&](size_t i) {
+        const File::Chunk& chunk = file.chunks[first + i];
+        const auto piece = std::span(out).subspan(chunk.start - start, chunk.size);
+        if (!decodeChunk(chunk.content, piece, chunk.settings, file.rans) || checksum(piece) != chunk.sum) ok = false;
+    });
+    if (!ok) return std::unexpected("plik jest uszkodzony (suma kontrolna się nie zgadza)");
+    out.resize(begin - start + length);
+    out.erase(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(begin - start));
+    return out;
+}
+
+inline std::expected<Bytes, std::string_view> decode(View in, unsigned threads = 0) {
+    const auto file = open(in);
+    if (!file) return std::unexpected(file.error());
+    return decodeRange(*file, 0, file->size, threads);
+}
+
+}  // namespace qoc

@@ -1,0 +1,810 @@
+// QOC - pakowanie. Format i rozpakowanie są w qoc.hpp.
+//
+// Droga danych:
+//   splitIntoChunks  tnie dane tam, gdzie zmienia się ich rodzaj
+//   chooseSettings   wybiera dla chunka jednostkę, filtr i krok, pakując małą próbkę
+//   planGreedy       tryb fast i high: w każdym miejscu bierze najbardziej opłacalny blok
+//   planBest         tryb max i ultra: szuka najtańszego ciągu bloków
+//   BlockWriter      zapisuje wybrane bloki
+//   rans::pack       na końcu skraca bajty, jeśli o to poproszono
+
+#pragma once
+#include <cmath>
+#include <functional>
+#include <numeric>
+#include <optional>
+#include <ranges>
+#include <span>
+#include <utility>
+
+#include <qoc/qoc.hpp>
+
+namespace qoc {
+
+constexpr size_t minChunk = 1u << 10;
+constexpr size_t maxStep = 8192;  // tak dalekiego kroku szukamy (w pliku mieści się 65535)
+
+// Jak dokładnie pakować? Rozpakowanie zawsze działa tak samo.
+enum class Level {
+    Fast,  // najszybciej
+    High,  // szuka powtórzeń w wielu miejscach
+    Max,   // wybiera najtańszy ciąg bloków
+    Ultra, // tak samo, ale szuka dużo dokładniej, najwolniej
+};
+
+// Im większy chunk, tym dalsze powtórzenia widać, ale tym mniej chunków dla wątków.
+constexpr size_t defaultChunk(Level level) { return level == Level::Ultra ? 8u << 20 : 4u << 20; }
+
+struct Settings {
+    size_t unit = 1;               // podstawowa jednostka: chunk użyje innej tylko wtedy, gdy wyraźnie pomaga
+    bool forceUnit = false;        // true: każdy chunk używa dokładnie `unit`
+    std::optional<Filter> filter;  // puste: każdy chunk sam wybiera filtr
+    size_t chunk = 0;              // największa wielkość, 1 KB..64 MB, 0 = dobrana do trybu
+    bool rans = false;             // skracanie bajtów
+    bool archive = false;          // dane to folder, patrz qoc_archive.hpp
+    Level level = Level::Fast;
+    unsigned threads = 0;          // 0 = tyle, ile ma procesor
+};
+
+// Ile bajtów zajmuje odległość w bloku COPY?
+constexpr size_t distanceBytes(size_t distance) { return distance <= 1u << 8 ? 1 : distance <= 1u << 16 ? 2 : 3; }
+
+// Ile jednostek potrzeba, żeby miały razem co najmniej tyle bajtów?
+constexpr size_t unitsFor(size_t bytes, size_t unit) { return (bytes + unit - 1) / unit; }
+
+// Filtr delta w stronę pakowania. Opis jest przy deltaInverse w qoc.hpp.
+inline Bytes deltaForward(View in, size_t step) {
+    Bytes out;
+    out.reserve(in.size());
+    for (size_t column = 0; column < step; ++column) {
+        Byte previous = 0;
+        for (size_t i = column; i < in.size(); i += step) {
+            out.push_back(static_cast<Byte>(in[i] - previous));
+            previous = in[i];
+        }
+    }
+    return out;
+}
+
+// Ile początkowych bajtów jest takich samych? Porównuje po 8 naraz.
+inline size_t commonBytes(const Byte* a, const Byte* b, size_t limit) {
+    size_t i = 0;
+    for (; i + 8 <= limit; i += 8)
+        if (const auto different = load<std::uint64_t>(a + i) ^ load<std::uint64_t>(b + i)) return i + std::countr_zero(different) / 8;
+    while (i < limit && a[i] == b[i]) ++i;
+    return i;
+}
+
+// Tabela: gdzie ostatnio dane zaczynały się tak samo jak w `pos`?
+class LastPlaces {
+public:
+    // Porównujemy pierwsze `bytes` bajtów, w górę do pełnych jednostek, ale najwyżej 8.
+    LastPlaces(View in, size_t unit, size_t bytes, size_t size, std::uint32_t empty)
+        : data_(in.data()), unit_(unit), skipped_(64 - 8 * std::min<size_t>(8, unitsFor(bytes, unit) * unit)),
+          shift_(64 - std::countr_zero(size)), places_(size, empty) {}
+
+    std::uint32_t& operator[](size_t pos) {
+        const auto start = load<std::uint64_t>(data_ + pos * unit_) << skipped_;
+        return places_[start * 0x9E3779B185EBCA87u >> shift_];
+    }
+
+private:
+    const Byte* data_;
+    size_t unit_, skipped_, shift_;
+    std::vector<std::uint32_t> places_;
+};
+
+// Pamięta, gdzie wcześniej dane zaczynały się tak samo.
+//   Tryb szybki: jedna tabela, w niej tylko ostatnie takie miejsce.
+//   Tryb mocny:  trzy tabele (według pierwszych 3, 4 i 8 bajtów), a `older_` prowadzi
+//                od każdego miejsca do coraz starszych.
+class History {
+public:
+    History(View in, size_t unit, bool strong)
+        : in_(in), unit_(unit), near_(in, unit, 3, strong ? 1 << 14 : 1 << 1, 0), far_(in, unit, strong ? 4 : unit == 1 ? 5 : 2 * unit, 1 << 16, 0),
+          distant_(in, unit, 8, strong ? 1 << 18 : 1 << 1, 0), older_(strong ? ring : 0) {}
+
+    // Woła visit(odległość) dla podobnych miejsc, dopóki visit zwraca true.
+    void search(size_t pos, auto&& visit) {
+        if (pos * unit_ + 8 > in_.size()) return;
+        const auto now = static_cast<std::uint32_t>(pos);
+        auto tryPlace = [&](std::uint32_t old) {
+            const size_t distance = now - old;
+            return distance == 0 || distance > maxDistance || visit(distance);
+        };
+
+        if (older_.empty()) {  // tryb szybki
+            auto& last = far_[pos];
+            tryPlace(last);
+            last = now;
+            return;
+        }
+
+        for (; added_ < pos; ++added_) add(added_);
+        std::uint32_t old = far_[pos];
+        for (int i = 0; i < searchDepth; ++i) {
+            if (!tryPlace(old)) return;
+            const std::uint32_t next = older_[old % ring];
+            if (next >= old || now - next > ring) break;  // starszych już nie ma
+            old = next;
+        }
+        if (tryPlace(near_[pos])) tryPlace(distant_[pos]);
+    }
+
+private:
+    static constexpr int searchDepth = 16;
+    static constexpr size_t ring = 1 << 16;  // tyle ostatnich miejsc pamięta tryb mocny
+
+    void add(size_t pos) {
+        // Środek długiego powtórzenia tylko zaśmiecałby pamięć.
+        const Byte* start = in_.data() + pos * unit_;
+        if (pos > 0 && std::memcmp(start, start - unit_, 8) == 0) return;
+        auto& last = far_[pos];
+        older_[pos % ring] = last;
+        last = near_[pos] = distant_[pos] = static_cast<std::uint32_t>(pos);
+    }
+
+    View in_;
+    size_t unit_;
+    LastPlaces near_, far_, distant_;
+    std::vector<std::uint32_t> older_;
+    size_t added_ = 0;
+};
+
+// Dokładniejsza pamięć dla trybów max i ultra. Miejsca, w których dane zaczynają się tak samo,
+// tworzą drzewo uporządkowane alfabetycznie: w lewo dane "mniejsze", w prawo "większe". Schodząc
+// w dół, porównujemy się z coraz bardziej podobnymi miejscami, więc długą kopię znajdujemy
+// w kilku krokach, a nie po przejrzeniu tysięcy miejsc.
+//
+// Każdy krok trafia w inne miejsce pamięci i procesor długo czeka na dane. Dlatego szukamy
+// dla kilku sąsiednich miejsc naraz, po jednym kroku na zmianę: gdy jedno czeka, liczą się inne.
+class Tree {
+public:
+    static constexpr size_t maxDepth = 24;
+    struct Match {
+        std::uint32_t distance, bytes;  // jak daleko wstecz i ile bajtów się zgadza
+    };
+
+    // `depth`: ile najwyżej kroków w dół robi jedno szukanie.
+    Tree(View in, size_t unit, size_t depth)
+        : in_(in), unit_(unit), depth_(depth), recent_(in, unit, 3, 1 << 14, none), roots_(in, unit, 4, 1 << 20, none), children_(in.size() / unit, {none, none}) {}
+
+    // Coraz dłuższe kopie dla `pos`. Kolejne wywołania muszą iść do przodu.
+    std::span<const Match> search(size_t pos) {
+        // Środek długiej kopii pomijamy: to samo leży już w drzewie w miejscu, z którego kopiujemy.
+        if (pos >= first_ + together) searchTogether(std::max(first_ + together, pos - std::min(pos, beforeCopyEnd)));
+        const Walk& walk = walks_[pos - first_];
+        return {walk.matches.data(), walk.found};
+    }
+
+private:
+    static constexpr std::uint32_t none = ~std::uint32_t{0};
+    static constexpr size_t together = 32, beforeCopyEnd = 4;
+    static constexpr size_t compared = 64;  // tyle jednostek ustala porządek w drzewie
+
+    // Szukanie dla jednego miejsca, przerywane po każdym kroku.
+    struct Walk {
+        const Byte* now;
+        size_t pos, limit, longest, steps, found;
+        std::uint32_t old;                   // z tym miejscem porównamy się w następnym kroku
+        std::array<std::uint32_t*, 2> link;  // tu podepniemy następne miejsce: [0] większe, [1] mniejsze
+        std::array<size_t, 2> same;          // tyle bajtów na pewno zgadza się w każdej z tych gałęzi
+        std::array<Match, maxDepth + 1> matches;
+    };
+
+    bool canSearch(size_t pos) const { return pos < children_.size() && pos * unit_ + 8 <= in_.size(); }
+    void fetch(std::uint32_t place) const {
+        if (place == none) return;
+        prefetch(in_.data() + size_t{place} * unit_);
+        prefetch(&children_[place]);
+    }
+
+    void searchTogether(size_t first) {
+        first_ = first;
+        std::array<Walk*, together> active;
+        size_t count = 0;
+        auto finish = [&] {
+            while (count > 0)
+                for (size_t i = 0; i < count;)
+                    if (step(*active[i])) ++i;
+                    else active[i] = active[--count];
+        };
+        for (size_t i = 0; i < together; ++i) {
+            const size_t pos = first + i;
+            Walk& walk = walks_[i];
+            walk.found = 0;
+            if (canSearch(pos + together)) {
+                prefetch(&roots_[pos + together]);
+                prefetch(&recent_[pos + together]);
+            }
+            if (!canSearch(pos)) continue;
+            // Szukania przeplatają się bezpiecznie tylko w różnych drzewach.
+            if (roots_[pos] != none && roots_[pos] >= first) finish();
+            start(walk, pos);
+            active[count++] = &walk;
+        }
+        finish();
+    }
+
+    // `pos` staje się korzeniem, a stary korzeń jest pierwszym miejscem do porównania.
+    void start(Walk& walk, size_t pos) {
+        const auto place = static_cast<std::uint32_t>(pos);
+        walk.now = in_.data() + pos * unit_;
+        walk.pos = pos;
+        walk.limit = std::min(compared * unit_, in_.size() - pos * unit_);
+        walk.steps = walk.longest = 0;
+        walk.link = {&children_[pos][1], &children_[pos][0]};
+        walk.same = {0, 0};
+        walk.old = std::exchange(roots_[pos], place);
+        fetch(walk.old);
+        // Krótka kopia: ostatnie miejsce z takimi samymi trzema bajtami.
+        if (const std::uint32_t old = std::exchange(recent_[pos], place); old != none) offer(walk, old, 0);
+    }
+
+    // Porównuje z miejscem `old` i zapamiętuje je, jeśli daje najdłuższą kopię.
+    size_t offer(Walk& walk, std::uint32_t old, size_t same) {
+        const Byte* then = in_.data() + size_t{old} * unit_;
+        same += commonBytes(then + same, walk.now + same, walk.limit - same);
+        if (same > walk.longest) {
+            walk.longest = same;
+            size_t bytes = same;
+            if (same == walk.limit) {  // cała porównywana część się zgadza, więc sprawdź dalej
+                const size_t end = std::min(maxCount * unit_, in_.size() - walk.pos * unit_);
+                bytes += commonBytes(then + same, walk.now + same, end - same);
+            }
+            walk.matches[walk.found++] = {static_cast<std::uint32_t>(walk.pos - old), static_cast<std::uint32_t>(bytes)};
+        }
+        return same;
+    }
+
+    // Jeden krok w dół drzewa. Zwraca false, gdy szukanie się skończyło.
+    bool step(Walk& walk) {
+        if (walk.old == none || walk.steps++ == depth_) {
+            *walk.link[0] = *walk.link[1] = none;
+            return false;
+        }
+        const std::uint32_t old = walk.old;
+        const size_t same = offer(walk, old, std::min(walk.same[0], walk.same[1]));
+        auto& child = children_[old];
+        if (same >= walk.limit) {  // identyczne: nowe miejsce zastępuje stare
+            *walk.link[1] = child[0];
+            *walk.link[0] = child[1];
+            return false;
+        }
+        // Bez `if`, bo procesor nie umiałby zgadnąć, w którą stronę pójdziemy.
+        const bool smaller = in_[old * unit_ + same] < walk.now[same];
+        *walk.link[smaller] = old;
+        walk.link[smaller] = &child[smaller];
+        walk.same[smaller] = same;
+        walk.old = child[smaller];
+        fetch(walk.old);
+        return true;
+    }
+
+    View in_;
+    size_t unit_, depth_;
+    LastPlaces recent_, roots_;  // trzy i cztery takie same bajty
+    std::vector<std::array<std::uint32_t, 2>> children_;
+    std::array<Walk, together> walks_;
+    size_t first_ = ~size_t{0} - together + 1;  // walks_ dotyczą miejsc od `first_`; na początku żadnych
+};
+
+// Czy jednostka różni się tylko trochę od tej sprzed `back` bajtów?
+inline bool isSimilar(const Byte* now, size_t back, size_t unit) {
+    size_t i = 0;
+    while (i < unit && static_cast<Byte>(now[i] - (now - back)[i] + 8) < 16) ++i;
+    return i == unit;
+}
+
+// Szuka kroku dla DIFF: ile jednostek wstecz leży zwykle coś podobnego?
+// W obrazku to piksel powyżej, a w tabeli to samo pole poprzedniego wiersza.
+inline size_t findStep(View in, size_t unit) {
+    const size_t total = in.size() / unit, longest = std::min(maxStep, total / 4);
+    if (longest < 2) return 1;
+    auto hits = [&](size_t step, size_t tries) {  // w ilu miejscach z `tries` pasuje?
+        size_t n = 0;
+        for (size_t i = 0; i < tries; ++i) n += isSimilar(in.data() + (longest + (total - longest) / tries * i) * unit, step * unit, unit);
+        return n;
+    };
+    // Dane prawie stałe nie potrzebują kroku, a tekst i programy (jednostka 1) rzadko są gładkie.
+    const size_t smooth = hits(1, 512);
+    if (smooth > 460 || (unit == 1 && smooth < 256)) return 1;
+
+    std::array<std::pair<size_t, size_t>, 16> best{};  // najpierw zgrubnie wszystkie, potem dokładnie 16 najlepszych
+    for (size_t step = 2; step <= longest; ++step) {
+        const std::pair found{hits(step, 128), step};
+        if (found > best.back()) {
+            best.back() = found;
+            std::ranges::sort(best, std::greater{});
+        }
+    }
+    for (auto& [n, step] : best) n = step ? hits(step, 2048) : 0;
+    return std::max<size_t>(1, std::ranges::max(best).second);
+}
+
+// Jeden blok: rodzaj, ile jednostek obejmuje i (dla COPY i DIFF) jak daleko wstecz sięga.
+struct Block {
+    Tag tag = Data;
+    size_t count = 0, distance = 0;
+};
+
+// Zapisuje kolejne bloki chunka. `Fixed` to wielkość jednostki znana już przy
+// kompilacji (szybszy kod) albo 0.
+template <size_t Fixed>
+class BlockWriter {
+public:
+    BlockWriter(View in, size_t unit, bool rans) : in_(in), unit_(unit), rans_(rans) { to(Tags).reserve(in.size() / 2); }
+
+    size_t position() const { return pos_; }
+    size_t lastDistance() const { return lastDistance_; }  // odległość z poprzedniego COPY
+    size_t pendingData() const { return pos_ - dataStart_; }  // jednostki, które czekają na blok DATA
+    const std::array<Bytes, partCount>& parts() const { return parts_; }
+
+    void skip(size_t count) { pos_ += count; }  // te jednostki zapisze DATA
+
+    void write(const Block& block) {
+        writeData();
+        if (block.tag == Run) putCount(Run, block.count, 31);
+        if (block.tag == Copy) {
+            const size_t bytes = block.distance == lastDistance_ ? 0 : distanceBytes(block.distance);
+            const size_t d = block.distance - 1;
+            putCount(Copy | bytes << 5, block.count, 31);
+            for (size_t i = 0; i < bytes; ++i) put(to(distancePart(bytes, i)), d >> (8 * i) & 255, 1);
+            lastDistance_ = block.distance;
+        }
+        if (block.tag == Diff) {
+            putCount(Diff | (block.distance != 1) << 4, block.count, 15);
+            const Byte* now = in_.data() + pos_ * unit();
+            const Byte* old = now - block.distance * unit();
+            const size_t bytes = block.count * unit();
+            auto difference = [&](size_t i) { return i < bytes ? static_cast<Byte>(now[i] - old[i] + 8) : 0; };
+            for (size_t i = 0; i < bytes; i += 2) put(to(Differences), difference(i) | difference(i + 1) << 4, 1);
+        }
+        pos_ += block.count;
+        dataStart_ = pos_;
+    }
+
+    Bytes finish() {
+        writeData();
+        append(to(Fresh), in_.subspan(pos_ * unit()));  // reszta, gdy chunk nie dzieli się przez jednostkę
+        if (!rans_) return std::move(parts_[0]);
+        Bytes packed;
+        for (const Bytes& part : parts_) rans::pack(part, packed);
+        return packed;
+    }
+
+private:
+    size_t unit() const { return Fixed ? Fixed : unit_; }
+    Bytes& to(Part part) { return parts_[rans_ ? part : 0]; }  // bez rANS wszystko do jednego ciągu
+
+    // Pierwszy bajt bloku z liczbą jednostek. `field` to największa liczba w polu: 31 albo 15.
+    void putCount(size_t tag, size_t count, size_t field) {
+        put(to(afterData_ ? TagsAfterData : Tags), tag | std::min(count - 1, field), 1);
+        afterData_ = false;
+        if (count > field) put(to(Extra), count - field - 1, 1);
+    }
+    void writeData() {
+        while (dataStart_ < pos_) {
+            const size_t n = std::min(pos_ - dataStart_, maxData);
+            put(to(afterData_ ? TagsAfterData : Tags), Data | (n - 1), 1);
+            afterData_ = true;
+            append(to(Fresh), in_.subspan(dataStart_ * unit(), n * unit()));
+            dataStart_ += n;
+        }
+    }
+
+    View in_;
+    size_t unit_;
+    bool rans_;
+    std::array<Bytes, partCount> parts_;
+    size_t pos_ = 0, dataStart_ = 0, lastDistance_ = 1;
+    bool afterData_ = false;
+};
+
+// Tryb fast i high: w każdym miejscu bierze blok, który oszczędza najwięcej bajtów.
+template <size_t Fixed>
+void planGreedy(View in, size_t anyUnit, size_t diffStep, bool strong, BlockWriter<Fixed>& out) {
+    const size_t unit = Fixed ? Fixed : anyUnit;
+    const size_t total = in.size() / unit;  // pozycje i długości liczymy w jednostkach
+    const Byte* data = in.data();
+    History history(in, unit, strong);
+
+    // Ile kolejnych jednostek od `pos` jest takich samych jak `distance` wcześniej?
+    auto countEqual = [&](size_t pos, size_t distance, size_t limit) {
+        const Byte* now = data + pos * unit;
+        return commonBytes(now - distance * unit, now, std::min(limit, total - pos) * unit) / unit;
+    };
+    // Ile kolejnych jednostek od `pos` różni się tylko trochę od tych sprzed `step` jednostek?
+    auto countSimilar = [&](size_t pos, size_t step) {
+        size_t n = 0;
+        while (n < maxDiffCount && pos + n < total && isSimilar(data + (pos + n) * unit, step * unit, unit)
+               && countEqual(pos + n, 1, 2) < 2) ++n;  // powtórzenia zostaw dla RUN
+        return n;
+    };
+    auto findBlock = [&](size_t pos) {
+        Block best;
+        std::ptrdiff_t bestSaved = 0;
+        const bool insideData = out.pendingData() > 0;
+        auto offer = [&](Tag tag, size_t count, size_t cost, size_t distance = 0) {
+            // Przerwany DATA trzeba potem zacząć od nowa, a to kosztuje bajt.
+            const auto saved = static_cast<std::ptrdiff_t>(count * unit) - static_cast<std::ptrdiff_t>(cost + insideData);
+            if (count > 0 && saved > bestSaved) best = {tag, count, distance}, bestSaved = saved;
+        };
+        if (pos > 0) {
+            const size_t n = countEqual(pos, 1, maxCount);
+            offer(Run, n, 1 + (n >= 32));
+            if (n >= 20) return best;  // tak dobre, że nie szukamy dalej
+        }
+        if (pos >= out.lastDistance()) {
+            const size_t n = countEqual(pos, out.lastDistance(), maxCount);
+            offer(Copy, n, 1 + (n >= 32), out.lastDistance());
+            if (!strong && bestSaved >= 6) return best;
+        }
+        history.search(pos, [&](size_t distance) {
+            // Następne miejsca są coraz dalej, więc wygrać może tylko dłuższa kopia.
+            // Najpierw szybki test: czy zgadza się jednostka, o którą ma być dłuższa?
+            const size_t next = pos + best.count;
+            if (next >= total) return false;
+            if (data[next * unit] != data[(next - distance) * unit]) return true;
+            const size_t n = countEqual(pos, distance, maxCount);
+            offer(Copy, n, 1 + distanceBytes(distance) + (n >= 32), distance);
+            return n < maxCount;  // czy szukać dalej
+        });
+        for (const size_t step : {size_t{1}, diffStep}) {
+            if (pos < step || bestSaved >= 6) break;
+            const size_t n = countSimilar(pos, step);
+            offer(Diff, n, 1 + (n >= 16) + (n * unit + 1) / 2, step);
+            if (diffStep == 1) break;
+        }
+        return best;
+    };
+
+    while (out.position() < total) {
+        const Block best = findBlock(out.position());
+        if (best.count > 0) out.write(best);
+        // Gdy długo nic nie pasuje, idź coraz większymi krokami.
+        else if (strong) out.skip(1);
+        else out.skip(std::min({total - out.position(), 1 + (out.pendingData() * unit >> 6), size_t{16}}));
+    }
+}
+
+// Ile bitów kosztuje zapisanie każdego bajtu w każdym ciągu? Liczymy w 1/16 bita.
+// Bez rANS zawsze 8 bitów, a z rANS zależy od tego, jak częsty jest dany bajt.
+struct Costs {
+    std::array<std::array<std::uint32_t, 256>, partCount> byte;
+    std::array<std::uint32_t, 16> difference;      // jedna 4-bitowa różnica
+
+    Costs() {
+        for (auto& part : byte) part.fill(8 * 16);
+        difference.fill(4 * 16);
+    }
+    explicit Costs(const std::array<Bytes, partCount>& parts) {
+        auto price = [](double count, double all) { return static_cast<std::uint32_t>(16 * std::min(14.0, std::log2(all / count))); };
+        std::array<double, 16> nibbles{};
+        for (size_t p = 0; p < partCount; ++p) {
+            std::array<double, 256> counts;
+            counts.fill(0.3);  // bajt, którego nie było, też może się pojawić
+            for (const Byte b : parts[p]) ++counts[b];
+            const double all = static_cast<double>(parts[p].size()) + 0.3 * 256;
+            for (size_t b = 0; b < 256; ++b) byte[p][b] = price(counts[b], all);
+            if (p == Differences) for (size_t b = 0; b < 256; ++b) nibbles[b & 15] += counts[b], nibbles[b >> 4] += counts[b];
+        }
+        const double all = std::accumulate(nibbles.begin(), nibbles.end(), 0.0);
+        for (size_t n = 0; n < 16; ++n) difference[n] = price(nibbles[n], all);
+    }
+};
+
+// Tryb max i ultra: znajduje najtańszy ciąg bloków, jak najkrótszą drogę na mapie.
+//   Miejsca w danych to miasta, a każdy możliwy blok to droga z `pos` do `pos + count`,
+//   której długość to jego koszt w bitach. Idziemy od początku i dla każdego miasta
+//   zapamiętujemy najtańszy znany sposób dojścia. Na końcu odczytujemy trasę od tyłu.
+template <size_t Fixed>
+void planBest(View in, size_t anyUnit, size_t diffStep, const Costs& costs, bool useDiff, bool thorough, std::uint32_t average, BlockWriter<Fixed>& out) {
+    const size_t unit = Fixed ? Fixed : anyUnit;
+    const size_t total = in.size() / unit;
+    const Byte* data = in.data();
+    Tree tree(in, unit, thorough ? Tree::maxDepth : 10);
+
+    // Miejsce droższe od następnego tylko o tyle też pomijamy: najwyżej 2 bity i nie więcej niż koszt jednej jednostki.
+    const std::uint32_t closeEnough = thorough ? 0 : std::min<std::uint32_t>(2 * 16, average);
+
+    // Koszt pierwszego bajtu bloku (i `extra`) dla każdej liczby jednostek, osobno po DATA.
+    using TagCosts = std::array<std::array<std::uint32_t, maxCount + 1>, 7>;  // 0-3: COPY według kk, 4: RUN, 5-6: DIFF
+    std::array<TagCosts, 2> allTagCosts{};
+    for (size_t after = 0; after < 2; ++after)
+        for (size_t kind = 0; kind < 7; ++kind)
+            for (size_t n = 1, field = kind < 5 ? 31 : 15; n <= field + 256; ++n) {
+                const size_t tag = kind < 4 ? Copy | kind << 5 : kind == 4 ? size_t{Run} : Diff | (kind - 5) << 4;
+                allTagCosts[after][kind][n] = costs.byte[after ? TagsAfterData : Tags][tag | std::min(n - 1, field)] + (n > field ? costs.byte[Extra][n - field - 1] : 0);
+            }
+
+    struct Place {
+        std::uint32_t price, lastDistance, distance;  // najtańsze dojście i ostatni blok na tej drodze
+        std::uint16_t count;
+        Tag tag;
+        Byte dataCount;  // ile jednostek ma już otwarty DATA
+    };
+    constexpr size_t window = 1 << 14;  // tyle miejsc liczymy naraz
+    constexpr size_t longEnough = 64;   // takiej kopii nie próbujemy skracać
+    constexpr std::uint32_t unreached = ~std::uint32_t{0};
+    std::vector<Place> places;
+    std::array<std::vector<std::uint32_t>, 2> similar, differenceCost;  // dla kroku 1 i `diffStep`
+    std::vector<Block> route;
+
+    while (out.position() < total) {
+        const size_t start = out.position(), size = std::min(total - start, window);
+        places.assign(size + 1, {unreached, 0, 0, 0, Data, 0});
+        places[0] = {0, static_cast<std::uint32_t>(out.lastDistance()), 0, 0, Data, static_cast<Byte>(out.pendingData() % maxData)};
+
+        // Od każdego miejsca: ile jednostek z rzędu nadaje się do DIFF i ile kosztują ich różnice.
+        const size_t steps[] = {1, diffStep}, diffKinds = !useDiff ? 0 : diffStep > 1 ? 2 : 1;
+        for (size_t k = 0; k < diffKinds; ++k) {
+            similar[k].assign(size + 1, 0);
+            differenceCost[k].assign(size + 1, 0);
+            for (size_t i = size; i-- > 0;) {
+                differenceCost[k][i] = differenceCost[k][i + 1];
+                const Byte* now = data + (start + i) * unit;
+                if (start + i < steps[k] || !isSimilar(now, steps[k] * unit, unit)) continue;
+                similar[k][i] = similar[k][i + 1] + 1;
+                for (size_t b = 0; b < unit; ++b) differenceCost[k][i] += costs.difference[static_cast<Byte>(now[b] - (now - steps[k] * unit)[b] + 8)];
+            }
+        }
+
+        for (size_t i = 0; i < size; ++i) {
+            const Place here = places[i];
+            if (here.price == unreached) continue;
+            // Jeśli o miejsce dalej można dojść tak samo tanio, to stąd nie warto iść.
+            if (i + 1 < size && places[i + 1].price <= here.price + closeEnough) continue;
+            const TagCosts& tagCost = allTagCosts[here.dataCount > 0];
+            const size_t pos = start + i, limit = std::min(maxCount, size - i);
+            auto countEqual = [&](size_t distance) {
+                const Byte* now = data + pos * unit;
+                return commonBytes(now - distance * unit, now, limit * unit) / unit;
+            };
+            auto arrive = [&](size_t count, std::uint32_t price, Tag tag, size_t distance, size_t lastDistance, size_t dataCount = 0) {
+                if (price < places[i + count].price)
+                    places[i + count] = {price, static_cast<std::uint32_t>(lastDistance), static_cast<std::uint32_t>(distance),
+                                         static_cast<std::uint16_t>(count), tag, static_cast<Byte>(dataCount)};
+            };
+            size_t longest = 0;
+            // Blok można też skrócić, więc próbujemy wszystkich długości od `least` do `n`.
+            auto arriveAll = [&](size_t least, size_t n, size_t kind, std::uint32_t price, Tag tag, size_t distance, size_t lastDistance) {
+                if (n >= longEnough) least = n;
+                for (size_t count = least; count <= n; ++count) arrive(count, price + tagCost[kind][count], tag, distance, lastDistance);
+                longest = std::max(longest, n);
+            };
+
+            // DATA z n+1 jednostkami zastępuje DATA z n, więc dopłacamy tylko różnicę.
+            std::uint32_t price = here.price + costs.byte[Tags][Data | here.dataCount] - (here.dataCount == 0 ? 0 : costs.byte[Tags][Data | (here.dataCount - 1)]);
+            for (size_t b = 0; b < unit; ++b) price += costs.byte[Fresh][data[pos * unit + b]];
+            arrive(1, price, Data, 0, here.lastDistance, (here.dataCount + 1) % maxData);
+
+            if (pos > 0) arriveAll(1, countEqual(1), 4, here.price, Run, 0, here.lastDistance);
+            if (pos >= here.lastDistance) arriveAll(1, countEqual(here.lastDistance), 0, here.price, Copy, here.lastDistance, here.lastDistance);
+
+            if (longest < longEnough) {
+                std::array<size_t, 4> reached;  // jak długą kopię mamy już przy odległości na 1, 2, 3 bajty
+                reached.fill(unitsFor(3, unit) - 1);
+                for (const auto [distance, same] : tree.search(pos)) {
+                    const size_t n = std::min(same / unit, limit), bytes = distanceBytes(distance), d = distance - 1;
+                    if (distance > maxDistance || n <= reached[bytes]) continue;
+                    std::uint32_t distanceCost = 0;
+                    for (size_t b = 0; b < bytes; ++b) distanceCost += costs.byte[distancePart(bytes, b)][d >> (8 * b) & 255];
+                    arriveAll(reached[bytes] + 1, n, bytes, here.price + distanceCost, Copy, distance, distance);
+                    for (size_t k = bytes; k < 4; ++k) reached[k] = std::max(reached[k], n);
+                }
+            }
+            for (size_t k = 0; k < diffKinds; ++k) {
+                const size_t n = std::min({size_t{similar[k][i]}, maxDiffCount, limit});
+                for (size_t count = 1; count <= n; count = count < 32 || count == n ? count + 1 : n)
+                    arrive(count, here.price + tagCost[5 + k][count] + differenceCost[k][i] - differenceCost[k][i + count] + (count * unit % 2 ? costs.difference[0] : 0), Diff, steps[k], here.lastDistance);
+            }
+            if (longest >= longEnough) i += longest - 1;  // długą kopię bierzemy od razu w całości
+        }
+
+        route.clear();
+        for (size_t i = size; i > 0; i -= places[i].count) route.push_back({places[i].tag, places[i].count, places[i].distance});
+        for (const Block& block : std::views::reverse(route)) {
+            if (block.tag == Data) out.skip(block.count);
+            else out.write(block);
+        }
+    }
+}
+
+template <size_t Fixed>
+Bytes encodeBlocks(View in, const Settings& s, const ChunkSettings& c) {
+    Bytes filtered;
+    if (c.filter == Filter::Delta) filtered = deltaForward(in, c.step);
+    if (c.filter == Filter::X86) {
+        filtered = Bytes(in.begin(), in.end());
+        x86Filter(filtered, true);
+    }
+    if (c.filter != Filter::None) in = filtered;
+    const size_t diffStep = c.filter == Filter::Delta ? 1 : c.step;  // delta już użyła kroku
+
+    const bool route = s.level >= Level::Max;  // szukać najtańszej trasy?
+    BlockWriter<Fixed> greedy(in, c.unit, s.rans);
+    if (!route || s.rans) planGreedy(in, c.unit, diffStep, s.level == Level::High, greedy);
+    if (!route) return greedy.finish();
+
+    // Koszty bajtów z rANS poznajemy z szybkiego pakowania tego samego chunka.
+    Costs costs = s.rans ? Costs(greedy.parts()) : Costs();
+    BlockWriter<Fixed> best(in, c.unit, s.rans);
+    // DIFF jest drogi w liczeniu, więc pomijamy go, gdy szybkie pakowanie prawie go nie użyło.
+    const bool useDiff = !s.rans || greedy.parts()[Differences].size() * 200 > in.size();
+    // Ile średnio kosztuje jednostka, w 1/16 bita?
+    size_t quick = in.size();
+    if (s.rans) quick = std::transform_reduce(greedy.parts().begin(), greedy.parts().end(), size_t{0}, std::plus{}, [](const Bytes& part) { return part.size(); });
+    const auto average = static_cast<std::uint32_t>(16 * 8 * quick * c.unit / in.size());
+    planBest(in, c.unit, diffStep, costs, useDiff, s.level == Level::Ultra, average, best);
+    return best.finish();
+}
+
+inline Bytes encodeBlocks(View in, const Settings& s, const ChunkSettings& c) {
+    switch (c.unit) {
+    case 1: return encodeBlocks<1>(in, s, c);
+    case 2: return encodeBlocks<2>(in, s, c);
+    case 3: return encodeBlocks<3>(in, s, c);
+    case 4: return encodeBlocks<4>(in, s, c);
+    default: return encodeBlocks<0>(in, s, c);
+    }
+}
+
+// Jaki odstęp pasuje do filtra delta? Ten, przy którym różnice bajtów są średnio najmniejsze:
+// 4 dla muzyki stereo 16-bit, długość rekordu dla tabel.
+inline size_t findStride(View sample) {
+    size_t best = 1;
+    std::uint64_t smallest = ~std::uint64_t{0};
+    for (size_t stride = 1; stride <= 64 && 2 * stride < sample.size(); ++stride) {
+        std::uint64_t sum = 0;
+        for (size_t i = stride; i < sample.size(); ++i) {
+            const auto difference = static_cast<Byte>(sample[i] - sample[i - stride]);
+            sum += std::min<unsigned>(difference, 256u - difference);
+        }
+        if (sum + sum / 32 < smallest) {  // wielokrotność tego samego odstępu daje prawie to samo
+            smallest = sum;
+            best = stride;
+        }
+    }
+    return best;
+}
+
+// Próbka fragmentu danych: kilka wycinków rozłożonych równo od początku do końca.
+inline Bytes takeSample(View in, size_t unit, size_t pieces, size_t piece) {
+    const size_t align = std::lcm(size_t{24}, unit);  // wycinek zaczyna się na początku jednostki, i to każdej z próbowanych
+    Bytes sample;
+    if (in.size() <= pieces * piece) {
+        append(sample, in);
+    } else {
+        for (size_t i = 0; i < pieces; ++i) {
+            const size_t start = (in.size() - piece) / (pieces - 1) * i;
+            append(sample, in.subspan(start / align * align, piece / align * align));
+        }
+    }
+    return sample;
+}
+inline Bytes smallSample(View in, size_t unit) { return takeSample(in, unit, 4, 8 << 10); }
+inline Bytes largeSample(View in, size_t unit, Level level) { return takeSample(in, unit, 8, level == Level::Fast ? 16 << 10 : 32 << 10); }
+
+// Dobiera ustawienia, pakując szybko próbkę danych na różne sposoby. Mała próbka to
+// eliminacje. Do finału na dużej próbce wchodzą najlepsi, ale tylko gdy wynik był bliski.
+inline ChunkSettings chooseSettings(View in, Settings s) {
+    const Level level = std::exchange(s.level, Level::Fast);
+    const Bytes sample = smallSample(in, s.unit);
+    struct Candidate {
+        size_t size;
+        ChunkSettings settings;
+        bool preferred;
+    };
+    std::vector<Candidate> candidates;
+    auto measure = [&](View data, const ChunkSettings& c, bool preferred) {
+        const size_t size = encodeBlocks(data, s, c).size();
+        return preferred ? size : size + size / 32;  // zmiana musi dać co najmniej 3%
+    };
+    auto attempt = [&](ChunkSettings c, bool preferred = true) { candidates.push_back({measure(sample, c, preferred), c, preferred}); };
+
+    attempt({s.unit});
+    if (!s.forceUnit)
+        for (const size_t unit : {1, 2, 3, 4, 8})
+            if (unit != s.unit) attempt({unit}, false);
+
+    const size_t unit = std::ranges::min_element(candidates, {}, &Candidate::size)->settings.unit, step = findStep(in, unit);
+    auto allowed = [&](Filter filter) { return s.filter ? *s.filter == filter : filter != Filter::Delta || !s.forceUnit; };
+    if (!allowed(Filter::None)) candidates.clear();  // wymuszony filtr: dotychczasowe próby się nie liczą
+    const bool forced = s.filter.has_value();
+    if (allowed(Filter::None) && step > 1) attempt({unit, Filter::None, step});
+    if (allowed(Filter::X86)) attempt({unit, Filter::X86, 1}, forced);
+    if (allowed(Filter::X86) && forced && step > 1) attempt({unit, Filter::X86, step});
+    if (allowed(Filter::Delta)) {
+        attempt({1, Filter::Delta, findStride(sample)}, forced);
+        if (step > 1 && step * unit < 65536) attempt({1, Filter::Delta, step * unit}, forced);
+    }
+
+    std::ranges::stable_sort(candidates, {}, &Candidate::size);
+    const size_t close = candidates[0].size + candidates[0].size / 8 + 100;
+    size_t finalists = 1;
+    while (finalists < std::min<size_t>(candidates.size(), 3) && candidates[finalists].size <= close) ++finalists;
+    if (finalists == 1) return candidates[0].settings;
+    candidates.resize(finalists);
+    const Bytes large = largeSample(in, s.unit, level);
+    for (Candidate& c : candidates) c.size = measure(large, c.settings, c.preferred);
+    return std::ranges::min_element(candidates, {}, &Candidate::size)->settings;
+}
+
+// Fragment danych, który trafi do jednego chunka.
+struct Piece {
+    size_t start = 0, size = 0;
+    ChunkSettings settings;
+};
+
+// Dzieli dane na chunki. Najpierw tnie je na małe fragmenty i dla każdego dobiera
+// ustawienia, a potem dokleja fragment do poprzedniego chunka, jeśli tamte ustawienia
+// są dla niego prawie tak samo dobre. Nowy chunk nie widzi wcześniejszych powtórzeń,
+// więc opłaca się dopiero przy wyraźnym zysku.
+inline std::vector<Piece> splitIntoChunks(View in, const Settings& s) {
+    const size_t pieceSize = std::min<size_t>(s.chunk, s.level == Level::Fast ? 2u << 20 : 1u << 20);
+    std::vector<Piece> pieces((in.size() + pieceSize - 1) / pieceSize);
+    auto dataOf = [&](const Piece& piece) { return in.subspan(piece.start, piece.size); };
+
+    inParallel(pieces.size(), s.threads, [&](size_t i) {
+        pieces[i].start = i * pieceSize;
+        pieces[i].size = std::min(pieceSize, in.size() - pieces[i].start);
+        pieces[i].settings = chooseSettings(dataOf(pieces[i]), s);
+    });
+
+    Settings quick = s;
+    quick.level = Level::Fast;
+    auto fits = [&](const Piece& piece, const ChunkSettings& other) {
+        if (piece.settings == other) return true;
+        const Bytes sample = largeSample(dataOf(piece), s.unit, s.level);
+        const size_t own = encodeBlocks(sample, quick, piece.settings).size();
+        return encodeBlocks(sample, quick, other).size() <= own + own / 16 + 100;
+    };
+    std::vector<Piece> areas;  // obszary o wspólnych ustawieniach
+    for (const Piece& piece : pieces) {
+        if (!areas.empty() && fits(piece, areas.back().settings)) areas.back().size += piece.size;
+        else areas.push_back(piece);
+    }
+
+    // Za duży obszar dzielimy na równe części, żeby wątki miały po tyle samo pracy.
+    std::vector<Piece> chunks;
+    for (const Piece& area : areas) {
+        const size_t parts = (area.size + s.chunk - 1) / s.chunk;
+        for (size_t i = 0; i < parts; ++i) {
+            const size_t from = area.size * i / parts, to = area.size * (i + 1) / parts;
+            chunks.push_back({area.start + from, to - from, area.settings});
+        }
+    }
+    return chunks;
+}
+
+// Chunk gotowy do zapisania, razem z nagłówkiem.
+inline Bytes encodeChunk(View in, const Settings& s, const ChunkSettings& c) {
+    Bytes content = encodeBlocks(in, s, c);
+    if (content.size() >= in.size()) content = Bytes(in.begin(), in.end());
+    Bytes out;
+    out.reserve(chunkHeaderSize + content.size());
+    put(out, content.size(), 4);
+    put(out, in.size(), 4);
+    put(out, checksum(in), 4);
+    put(out, c.unit, 1);
+    put(out, static_cast<Byte>(c.filter), 1);
+    put(out, c.step, 2);
+    append(out, content);
+    return out;
+}
+
+inline Bytes encode(View in, Settings s) {
+    if (s.chunk == 0) s.chunk = defaultChunk(s.level);
+    const std::vector<Piece> pieces = splitIntoChunks(in, s);
+    std::vector<Bytes> chunks(pieces.size());
+    inParallel(chunks.size(), s.threads, [&](size_t i) { chunks[i] = encodeChunk(in.subspan(pieces[i].start, pieces[i].size), s, pieces[i].settings); });
+
+    Bytes out(magic.begin(), magic.end());
+    put(out, s.rans | s.archive << 1, 1);
+    put(out, in.size(), 8);
+    for (const Bytes& chunk : chunks) append(out, chunk);
+    return out;
+}
+
+}  // namespace qoc

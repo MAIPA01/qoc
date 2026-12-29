@@ -1,0 +1,3 @@
+# Wszędzie końce linii LF, żeby łatki pasowały też w Windows.
+* text=auto eol=lf
+*.pdf binary
