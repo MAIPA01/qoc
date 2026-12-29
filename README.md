@@ -81,8 +81,10 @@ The data is cut into pieces of 1 MB (2 MB in `fast` and `high`). For each piece 
 2. Pack the sample in `fast` mode with units of 1, 2, 3, 4 and 8 bytes.
 3. Look for a step: test distances of up to 8192 units and count how often a unit differs only slightly from the one that far back. In an image this finds the pixel above.
 4. Try the step, the x86 filter and the delta filter. The delta stride is the distance of 1 to 64 bytes with the smallest average difference; the step found above is tried as well.
-5. If the best unit is 3 or 4 bytes, the data may be pixels: try subtracting green from the two other colors, and then also the pixel above. If delta with an even stride wins, the data may be sound: try the wave filter, which predicts each 16-bit sample from the two before it.
+5. If the best unit is 3 or 4 bytes, try the unit byte filter: subtract one byte of each unit from the two next to it, and then also the unit one step back. If delta with an even stride wins, try 16-bit prediction, which guesses each number from the two before it.
 6. If the best results are close, compare up to 3 of them again on a larger sample: 8 slices of 32 KB (16 KB in `fast`).
+
+The encoder never looks at the type, name or header of a file. Every filter is only an operation on bytes, and the one that makes the sample smallest wins. The unit byte filter often wins for pixels and 16-bit prediction for sound, but the encoder does not know that. File extensions only decide the order of files in a folder.
 
 Anything other than the default unit without a filter must win by at least 3%, because samples can mislead. The x86 filter needs 11%: it breaks long repeats between similar programs, and a sample cannot show that.
 

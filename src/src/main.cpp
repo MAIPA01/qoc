@@ -37,7 +37,7 @@ constexpr const char* help =
     "                         chunk użyje innej tylko wtedy, gdy wyraźnie pomaga\n"
     "  -U, --force-unit 4     dokładnie taka jednostka w każdym chunku\n"
     "  -x, --x86              zawsze filtr dla programów\n"
-    "  -d, --delta            zawsze filtr dla tabel, map i dźwięku\n"
+    "  -d, --delta            zawsze filtr delta, pomaga np. w tabelach\n"
     "  -F, --no-filter        nigdy nie używaj filtra\n"
     "\n"
     "Rozpakowanie:\n"

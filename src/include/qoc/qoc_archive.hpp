@@ -84,7 +84,7 @@ struct Entry {
 };
 
 // Treść każdego pliku zaczyna się od pozycji podzielnej przez 24, a luki wypełniają zera. Dzięki temu
-// piksele (3 albo 4 bajty) i próbki dźwięku leżą w każdym pliku tak samo i lepiej się pakują.
+// jednostki po 2, 3, 4 albo 8 bajtów leżą w każdym pliku tak samo i lepiej się pakują.
 constexpr std::uint64_t fileAlign = 24;
 constexpr std::uint64_t aligned(std::uint64_t position) { return (position + fileAlign - 1) / fileAlign * fileAlign; }
 

@@ -8,8 +8,8 @@
 //   się tam, gdzie zmienia się rodzaj danych. Chunk ma własny nagłówek (16 bajtów):
 //     size   ile danych jest w chunku
 //     unit   wielkość jednostki, czyli po ile bajtów liczymy (1..255)
-//     filter przekształcenie danych przed pakowaniem: brak, x86 (programy), delta (tabele),
-//            kolor (obrazy), kolor i piksel wyżej (obrazy), fala (dźwięk)
+//     filter przekształcenie danych przed pakowaniem: brak, x86, delta, bajt jednostki, bajt jednostki i krok,
+//            przewidywanie 16-bitowe. Format nie wie, co jest w danych, filtr to tylko działanie na bajtach
 //     step   krok: jak daleko wstecz leży podobna jednostka, np. szerokość obrazka
 //   Jeśli zawartość ma tyle samo bajtów co dane, to są to dane bez zmian.
 //
@@ -76,14 +76,14 @@ constexpr size_t maxCount = 287;      // COPY, COPY2: 32 + extra
 constexpr size_t maxDiffCount = 271;  // DIFF: 16 + extra
 constexpr size_t maxDistance = 1u << 24;
 
-enum class Filter : Byte { None, X86, Delta, Color, ColorAbove, Wave };
+enum class Filter : Byte { None, X86, Delta, UnitByte, UnitByteStep, Predict16 };
 
 // Ustawienia jednego chunka, zapisane w jego nagłówku.
 struct ChunkSettings {
     size_t unit = 1;
     Filter filter = Filter::None;
     size_t step = 1;  // w jednostkach; przy filtrze delta jednostka to zawsze 1 bajt
-    size_t phase = 0;  // Color: który bajt jednostki to zieleń; Wave: od którego bajtu zaczynają się próbki
+    size_t phase = 0;  // UnitByte: który bajt jednostki odejmujemy; Predict16: od którego bajtu zaczynają się liczby
     bool splitFresh = false;  // nowe jednostki w 16 ciągach, patrz kindOf
     bool linked = false;      // może kopiować z wcześniejszych chunków
     bool operator==(const ChunkSettings&) const = default;
@@ -122,23 +122,25 @@ inline void x86Filter(std::span<Byte> data, bool forward) {
     }
 }
 
-// Filtr koloru. W pikselach RGB i RGBA czerwony, zielony i niebieski zmieniają się razem, więc
-// po odjęciu zieleni od sąsiednich dwóch bajtów zostają małe liczby. Przezroczystości nie rusza.
-inline void colorFilter(std::span<Byte> data, size_t unit, size_t green, bool forward) {
+// Filtr bajtu jednostki. Wybrany bajt każdej jednostki odejmuje od dwóch bajtów obok niego. Gdy te
+// bajty zmieniają się razem, zostają małe liczby. Działa dla jednostek po 3 i 4 bajty (przy 4 jeden
+// bajt zostaje bez zmian). Pomaga na przykład w pikselach RGB.
+inline void unitByteFilter(std::span<Byte> data, size_t unit, size_t chosen, bool forward) {
     for (size_t i = 0; i + unit <= data.size(); i += unit)
-        for (const size_t other : {(green + 1) % unit, (green + unit - 1) % unit}) data[i + other] += static_cast<Byte>(forward ? -data[i + green] : data[i + green]);
+        for (const size_t other : {(chosen + 1) % unit, (chosen + unit - 1) % unit}) data[i + other] += static_cast<Byte>(forward ? -data[i + chosen] : data[i + chosen]);
 }
 
-// Od każdego bajtu odejmuje bajt sprzed `distance` bajtów: w obrazie to piksel wyżej.
-inline void aboveFilter(std::span<Byte> data, size_t distance, bool forward) {
+// Od każdego bajtu odejmuje bajt sprzed `distance` bajtów. Drugi etap filtra UnitByteStep.
+inline void stepFilter(std::span<Byte> data, size_t distance, bool forward) {
     if (forward) for (size_t i = data.size(); i-- > distance;) data[i] -= data[i - distance];
     else for (size_t i = distance; i < data.size(); ++i) data[i] += data[i - distance];
 }
 
-// Filtr fali, dla dźwięku z próbkami po 16 bitów. Zgaduje, że dźwięk zmieni się tak samo jak ostatnio:
-// próbka = 2 * poprzednia - jeszcze wcześniejsza, i zostawia tylko pomyłkę. `step` to odległość
-// w bajtach do poprzedniej próbki tego samego kanału: 2 dla mono, 4 dla stereo.
-inline void waveFilter(std::span<Byte> data, size_t step, size_t phase, bool forward) {
+// Filtr przewidywania. Dane to liczby 16-bitowe. Zgaduje, że liczba zmieni się tak samo jak ostatnio:
+// liczba = 2 * poprzednia - jeszcze wcześniejsza, i zostawia tylko pomyłkę. `step` to parzysta
+// odległość w bajtach do poprzedniej liczby z tego samego ciągu, bo ciągi mogą się przeplatać.
+// Pomaga na przykład w dźwięku: 2 dla mono, 4 dla stereo.
+inline void predict16Filter(std::span<Byte> data, size_t step, size_t phase, bool forward) {
     auto read = [&](size_t i) { return static_cast<unsigned>(data[i] | data[i + 1] << 8); };
     auto change = [&](size_t i) {
         const unsigned guess = i >= phase + 2 * step ? 2 * read(i - step) - read(i - 2 * step) : i >= phase + step ? read(i - step) : 0;
@@ -281,9 +283,9 @@ inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bo
 inline void undoFilter(std::span<Byte> data, const ChunkSettings& c) {
     if (c.filter == Filter::X86) x86Filter(data, false);
     if (c.filter == Filter::Delta) deltaInverse(data, c.step);
-    if (c.filter == Filter::ColorAbove) aboveFilter(data, c.step * c.unit, false);
-    if (c.filter == Filter::Color || c.filter == Filter::ColorAbove) colorFilter(data, c.unit, c.phase, false);
-    if (c.filter == Filter::Wave) waveFilter(data, c.step, c.phase, false);
+    if (c.filter == Filter::UnitByteStep) stepFilter(data, c.step * c.unit, false);
+    if (c.filter == Filter::UnitByte || c.filter == Filter::UnitByteStep) unitByteFilter(data, c.unit, c.phase, false);
+    if (c.filter == Filter::Predict16) predict16Filter(data, c.step, c.phase, false);
 }
 
 // Plik zaszyfrowany hasłem ma flagi równe 4 i własny nagłówek. Opis i szyfrowanie są w qoc_crypt.hpp.
@@ -358,8 +360,8 @@ inline std::expected<File, std::string_view> open(View in) {
         c.linked = filterByte & 32;
         c.phase = filterByte >> 6;
         c.step = reader.number(2);
-        const bool color = c.filter == Filter::Color || c.filter == Filter::ColorAbove, wave = c.filter == Filter::Wave;
-        const bool phaseOk = color ? (c.unit == 3 || c.unit == 4) && c.phase < c.unit : wave ? c.phase < 2 && c.step % 2 == 0 : c.phase == 0;
+        const bool unitByte = c.filter == Filter::UnitByte || c.filter == Filter::UnitByteStep;
+        const bool phaseOk = unitByte ? (c.unit == 3 || c.unit == 4) && c.phase < c.unit : c.filter == Filter::Predict16 ? c.phase < 2 && c.step % 2 == 0 : c.phase == 0;
         if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 5 || !phaseOk || (c.splitFresh && !file.rans) || (c.linked && file.chunks.empty()) || c.step == 0) return std::unexpected("plik jest uszkodzony (nagłówek chunka)");
         file.chunks.push_back({start, chunkSize, sum, c, reader.take(bytes)});
         start += chunkSize;

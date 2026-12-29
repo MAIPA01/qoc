@@ -147,8 +147,8 @@ void testFilters() {
         qoc::Bytes data(rng() % 70);
         for (auto& b : data) b = codes[rng() % std::size(codes)];
         const size_t unit = 3 + rng() % 2;
-        const qoc::ChunkSettings all[] = {{1, qoc::Filter::X86}, {1, qoc::Filter::Delta, 1 + rng() % 9}, {unit, qoc::Filter::Color, 1, rng() % unit},
-                                          {unit, qoc::Filter::ColorAbove, 1 + rng() % 9, rng() % unit}, {2, qoc::Filter::Wave, 2 + 2 * (rng() % 3), rng() % 2}};
+        const qoc::ChunkSettings all[] = {{1, qoc::Filter::X86}, {1, qoc::Filter::Delta, 1 + rng() % 9}, {unit, qoc::Filter::UnitByte, 1, rng() % unit},
+                                          {unit, qoc::Filter::UnitByteStep, 1 + rng() % 9, rng() % unit}, {2, qoc::Filter::Predict16, 2 + 2 * (rng() % 3), rng() % 2}};
         for (const auto& c : all) {
             qoc::Bytes room;
             const qoc::View changed = qoc::filterChunk(data, c, room);
