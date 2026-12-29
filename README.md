@@ -81,7 +81,7 @@ Except in `fast`, chunks are linked: a chunk may copy from the chunks before it,
 | Mode | How it searches |
 |---|---|
 | `fast` | one hash table that remembers the last place with the same first bytes; takes growing steps when nothing matches |
-| `high` | tables for the first 3, 4 and 8 bytes, plus links to up to 16 older places |
+| `high` | tables for the first 3, 4 and 8 bytes, plus links to up to 8 older places; also takes growing steps, but later than `fast` |
 | `max` | a binary tree sorted by content, up to 10 steps deep |
 | `ultra` | the same tree, up to 24 steps deep |
 

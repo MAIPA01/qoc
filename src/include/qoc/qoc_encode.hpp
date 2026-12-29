@@ -78,6 +78,15 @@ inline size_t commonBytes(const Byte* a, const Byte* b, size_t limit) {
     return i;
 }
 
+// To samo, ale do tyłu: ile bajtów tuż przed `a` i `b` jest takich samych?
+inline size_t commonBytesBefore(const Byte* a, const Byte* b, size_t limit) {
+    size_t i = 0;
+    for (; i + 8 <= limit; i += 8)
+        if (const auto different = load<std::uint64_t>(a - i - 8) ^ load<std::uint64_t>(b - i - 8)) return i + static_cast<size_t>(std::countl_zero(different)) / 8;
+    while (i < limit && a[-static_cast<std::ptrdiff_t>(i) - 1] == b[-static_cast<std::ptrdiff_t>(i) - 1]) ++i;
+    return i;
+}
+
 // Tabela: gdzie ostatnio dane zaczynały się tak samo jak w `pos`?
 class LastPlaces {
 public:
@@ -135,7 +144,7 @@ public:
     }
 
 private:
-    static constexpr int searchDepth = 16;
+    static constexpr int searchDepth = 8;
     static constexpr size_t ring = 1 << 16;  // tyle ostatnich miejsc pamięta tryb mocny
 
     void add(size_t pos) {
@@ -301,12 +310,14 @@ struct FarCopy {
 // według pozycji, tylko według treści: tam, gdzie skrót następnych 8 bajtów zaczyna się od dwóch
 // zer. Dwie takie same kopie mają więc zapamiętane te same miejsca, gdziekolwiek leżą.
 // Bliskie powtórzenia pomijamy, bo znajdą je dokładniejsze History i Tree.
-inline std::vector<FarCopy> findFar(View in) {
+// Każdy chunk ma osobną listę. Gdy jest gotowa, wołamy ready(k), a wtedy inny wątek może już pakować
+// ten chunk, choć szukanie dopiero idzie dalej. `ends` mówi, gdzie w `in` kończą się chunki.
+inline void findFar(View in, std::span<const size_t> ends, std::span<std::vector<FarCopy>> found, auto&& ready) {
     constexpr size_t near = 1 << 16, shortest = 16;
     const size_t places = std::bit_ceil(std::clamp<size_t>(in.size() / 8, 1 << 10, 1 << 21));
     constexpr std::uint32_t none = ~std::uint32_t{0};
     std::vector<std::uint32_t> last(places, none);
-    std::vector<FarCopy> found;
+    size_t chunk = 0;  // pierwszy chunk, którego lista nie jest gotowa
     size_t done = 0;  // do tego miejsca mamy już kopię
 
     // Najpierw wybieramy miejsca z kawałka danych i prosimy pamięć o ich pola w tabeli, a dopiero potem
@@ -316,6 +327,7 @@ inline std::vector<FarCopy> findFar(View in) {
     std::array<Sample, block> samples;
     const size_t end = in.size() < 8 ? 0 : in.size() - 7;
     for (size_t start = 0; start < end; start += block) {
+        while (ends[chunk] <= start) ready(chunk++);
         size_t count = 0;
         for (size_t pos = start; pos < std::min(start + block, end); ++pos) {
             const std::uint64_t hash = load<std::uint64_t>(&in[pos]) * 0x9E3779B185EBCA87u;
@@ -327,15 +339,18 @@ inline std::vector<FarCopy> findFar(View in) {
             const size_t pos = samples[i].pos;
             const std::uint32_t old = std::exchange(last[samples[i].slot], samples[i].pos);
             if (pos < done || old == none || pos - old <= near || pos - old > maxDistance) continue;
-            size_t before = 0;
-            while (before < old && pos - before > done && in[pos - before - 1] == in[old - before - 1]) ++before;
+            const size_t before = commonBytesBefore(&in[old], &in[pos], std::min<size_t>(old, pos - done));
             const size_t after = commonBytes(&in[old], &in[pos], in.size() - pos);
             if (before + after < shortest) continue;
             done = pos + after;
-            found.push_back({pos - before, done, pos - old});
+            // Powtórzenie może wystawać poza chunk, wtedy trafia do kilku list.
+            for (size_t k = chunk; k < ends.size(); ++k) {
+                if (ends[k] > pos - before) found[k].push_back({pos - before, done, pos - old});
+                if (ends[k] >= done) break;
+            }
         }
     }
-    return found;
+    while (chunk < ends.size()) ready(chunk++);
 }
 
 // Dane jednego chunka i to, co wie o wcześniejszych chunkach z łańcucha.
@@ -526,6 +541,8 @@ void planGreedy(Segment segment, size_t anyUnit, size_t diffStep, bool strong, B
     const Byte* data = in.data();
     History history(in, unit, strong);
 
+    constexpr size_t goodEnough = 64;  // przy tylu bajtach kopii nie szukamy dłuższej
+
     // Ile kolejnych jednostek od `pos` jest takich samych jak `distance` wcześniej?
     auto countEqual = [&](size_t pos, size_t distance, size_t limit) {
         const Byte* now = data + pos * unit;
@@ -564,7 +581,7 @@ void planGreedy(Segment segment, size_t anyUnit, size_t diffStep, bool strong, B
         size_t farDistance = 0;
         if (const size_t n = std::min(segment.farCount(pos, unit, farDistance), maxCount); n > 0) {
             offer(Copy, n, 1 + distanceBytes(farDistance) + (n >= 32), farDistance);
-            if (n * unit >= 64) return std::pair(best, bestSaved);
+            if (n * unit >= goodEnough) return std::pair(best, bestSaved);
         }
         history.search(pos, [&](size_t distance) {
             // Następne miejsca są coraz dalej, więc wygrać może tylko dłuższa kopia.
@@ -574,7 +591,7 @@ void planGreedy(Segment segment, size_t anyUnit, size_t diffStep, bool strong, B
             if (data[next * unit] != data[(next - distance) * unit]) return true;
             const size_t n = countEqual(pos, distance, maxCount);
             offer(Copy, n, 1 + distanceBytes(distance) + (n >= 32), distance);
-            return n < maxCount;  // czy szukać dalej
+            return n * unit < goodEnough;  // czy szukać dalej
         });
         for (const size_t step : {size_t{1}, diffStep}) {
             if (pos < step || bestSaved >= 6) break;
@@ -601,8 +618,7 @@ void planGreedy(Segment segment, size_t anyUnit, size_t diffStep, bool strong, B
         }
         if (best.count > 0) out.write(best);
         // Gdy długo nic nie pasuje, idź coraz większymi krokami.
-        else if (strong) out.skip(1);
-        else out.skip(std::min({total - out.position(), 1 + (out.pendingData() * unit >> 6), size_t{16}}));
+        else out.skip(std::min({total - out.position(), 1 + (out.pendingData() * unit >> (strong ? 8 : 6)), size_t{16}}));
     }
 }
 
@@ -888,9 +904,15 @@ inline Bytes takeSample(View in, size_t unit, size_t pieces, size_t piece) {
 inline Bytes smallSample(View in, size_t unit) { return takeSample(in, unit, 4, 8 << 10); }
 inline Bytes largeSample(View in, size_t unit, Level level) { return takeSample(in, unit, 8, level == Level::Fast ? 16 << 10 : 32 << 10); }
 
+// Wybrane ustawienia i wielkość dużej próbki po spakowaniu z nimi (0: nie sprawdzano).
+struct Choice {
+    ChunkSettings settings;
+    size_t sampleSize = 0;
+};
+
 // Dobiera ustawienia, pakując szybko próbkę danych na różne sposoby. Mała próbka to
 // eliminacje. Do finału na dużej próbce wchodzą najlepsi, ale tylko gdy wynik był bliski.
-inline ChunkSettings chooseSettings(View in, Settings s) {
+inline Choice chooseSettings(View in, Settings s) {
     const Level level = std::exchange(s.level, Level::Fast);
     const Bytes sample = smallSample(in, s.unit);
     struct Candidate {
@@ -926,17 +948,19 @@ inline ChunkSettings chooseSettings(View in, Settings s) {
     const size_t close = candidates[0].size + candidates[0].size / 8 + 100;
     size_t finalists = 1;
     while (finalists < std::min<size_t>(candidates.size(), 3) && candidates[finalists].size <= close) ++finalists;
-    if (finalists == 1) return candidates[0].settings;
+    if (finalists == 1) return {candidates[0].settings};
     candidates.resize(finalists);
     const Bytes large = largeSample(in, s.unit, level);
     for (Candidate& c : candidates) c.size = measure(large, c.settings, c.preferred);
-    return std::ranges::min_element(candidates, {}, &Candidate::size)->settings;
+    const Candidate& best = *std::ranges::min_element(candidates, {}, &Candidate::size);
+    return {best.settings, best.preferred ? best.size : best.size * 32 / 33};
 }
 
 // Fragment danych, który trafi do jednego chunka.
 struct Piece {
     size_t start = 0, size = 0;
     ChunkSettings settings;
+    size_t sampleSize = 0;  // patrz Choice
 };
 
 // Dzieli dane na chunki. Najpierw tnie je na małe fragmenty i dla każdego dobiera
@@ -951,7 +975,9 @@ inline std::vector<Piece> splitIntoChunks(View in, const Settings& s) {
     inParallel(pieces.size(), s.threads, [&](size_t i) {
         pieces[i].start = i * pieceSize;
         pieces[i].size = std::min(pieceSize, in.size() - pieces[i].start);
-        pieces[i].settings = chooseSettings(dataOf(pieces[i]), s);
+        const Choice choice = chooseSettings(dataOf(pieces[i]), s);
+        pieces[i].settings = choice.settings;
+        pieces[i].sampleSize = choice.sampleSize;
     });
 
     Settings quick = s;
@@ -959,13 +985,18 @@ inline std::vector<Piece> splitIntoChunks(View in, const Settings& s) {
     auto fits = [&](const Piece& piece, const ChunkSettings& other) {
         if (piece.settings == other) return true;
         const Bytes sample = largeSample(dataOf(piece), s.unit, s.level);
-        const size_t own = encodeBlocks(sample, quick, piece.settings).content.size();
+        const size_t own = piece.sampleSize > 0 ? piece.sampleSize : encodeBlocks(sample, quick, piece.settings).content.size();
         return encodeBlocks(sample, quick, other).content.size() <= own + own / 16 + 100;
     };
+    // Czy pasują ustawienia poprzedniego fragmentu? Zwykle wystarczy ta odpowiedź, a liczą ją wszystkie wątki.
+    std::vector<char> fitsPrevious(pieces.size());
+    inParallel(pieces.size(), s.threads, [&](size_t i) { fitsPrevious[i] = i > 0 && fits(pieces[i], pieces[i - 1].settings); });
+
     std::vector<Piece> areas;  // obszary o wspólnych ustawieniach
-    for (const Piece& piece : pieces) {
-        if (!areas.empty() && fits(piece, areas.back().settings)) areas.back().size += piece.size;
-        else areas.push_back(piece);
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        const bool joins = i > 0 && (areas.back().settings == pieces[i - 1].settings ? fitsPrevious[i] : fits(pieces[i], areas.back().settings));
+        if (joins) areas.back().size += pieces[i].size;
+        else areas.push_back(pieces[i]);
     }
 
     // Za duży obszar dzielimy na równe części, żeby wątki miały po tyle samo pracy.
@@ -1015,12 +1046,19 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
         data[i] = place;
         rooms[i] = {};
     });
-    const std::vector<FarCopy> far = linked ? findFar(room) : std::vector<FarCopy>{};
 
+    // Zadanie 0 szuka dalekich powtórzeń, a pozostałe pakują po jednym chunku, gdy tylko ich lista jest gotowa.
+    std::vector<std::vector<FarCopy>> far(pieces.size());
+    std::vector<size_t> ends;
+    for (const Piece& piece : pieces) ends.push_back(piece.start + piece.size - begin);
+    Progress listed(pieces.size());
     std::vector<Bytes> chunks(pieces.size());
-    inParallel(pieces.size(), s.threads, [&](size_t i) {
+    inParallel(pieces.size() + linked, s.threads, [&](size_t job) {
+        if (linked && job == 0) return findFar(room, ends, far, [&](size_t k) { listed.set(k, 1); });
+        const size_t i = job - linked;
+        if (linked) listed.waitFor(i, 1);
         const ChunkSettings& c = pieces[i].settings;
-        const Segment segment{data[i], pieces[i].start - begin, far};
+        const Segment segment{data[i], pieces[i].start - begin, far[i]};
         withUnit(c.unit, [&]<size_t Fixed>() {
             packSegment<Fixed>(segment, s, c, [&](auto& writer) {
                 chunks[i] = finishChunk(in.subspan(pieces[i].start, pieces[i].size), data[i], c, i > 0, writer.finish());
