@@ -27,7 +27,6 @@ constexpr const char* help =
     "                         1 albo high   mniejszy plik, wolniej\n"
     "                         2 albo max    jeszcze mniejszy, jeszcze wolniej\n"
     "                         3 albo ultra  najmniejszy plik, najwolniej\n"
-    "  -r, --rans             skracaj bajty: mniejszy plik, trochę wolniej\n"
     "  -c, --chunk 4M         największy chunk, 1K-64M (domyślnie 4M, dla ultra 8M)\n"
     "  -p, --package 100M     podziel na paczki najwyżej tej wielkości: wynik.qoc, wynik.001.qoc, ...\n"
     "  -P, --password         zaszyfruj hasłem, program sam o nie zapyta; zapomnianego nie da się odzyskać\n"
@@ -154,7 +153,6 @@ Options parseOptions(const std::vector<std::string>& args) {
         packing = packing || !general;
         if (general) {}
         else if (is("-m", "--mode")) s.level = parseLevel(value());
-        else if (is("-r", "--rans")) s.rans = true;
         else if (is("-c", "--chunk")) s.chunk = parseNumber(value(), qoc::minChunk, qoc::maxChunk), o.chunkGiven = true;
         else if (is("-p", "--package")) o.partSize = parseNumber(value(), 1024, std::size_t{1} << 50);
         else if (is("-P", "--password")) o.encrypt = true;

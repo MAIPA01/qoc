@@ -128,7 +128,7 @@ Bytes packFolder(const fs::path& folder, auto&& leaveOut, size_t& skipped) {
     }
     for (const Entry& entry : entries) {
         if (entry.isFolder()) continue;
-        data.resize(aligned(data.size()));
+        data.resize(aligned(data.size()), 0);
         const Bytes content = readFile(root / toPath(std::string_view(entry.path).substr(top.size())));
         if (content.size() != entry.size) fail("plik zmienił się w trakcie pakowania: " + entry.path);
         append(data, content);

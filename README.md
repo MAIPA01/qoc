@@ -23,8 +23,8 @@ Działa też GCC 14: `cmake -B build/gcc -DCMAKE_CXX_COMPILER=g++-14`. Sprawdzon
 ## Użycie
 
     qoc compress   zdjecia zdjecia.qoc            # folder albo plik; krócej: c
-    qoc compress   plik plik.qoc -r               # szybko
-    qoc compress   plik plik.qoc -r -m ultra      # najmniejszy wynik, najwolniej
+    qoc compress   plik plik.qoc                  # szybko
+    qoc compress   plik plik.qoc -m ultra         # najmniejszy wynik, najwolniej
     qoc list       zdjecia.qoc                    # krócej: l
     qoc decompress zdjecia.qoc gdzie              # krócej: d
     qoc decompress zdjecia.qoc gdzie -f zdjecia/kot.png
@@ -39,7 +39,7 @@ Tryby od najszybszego: `fast`, `high`, `max`, `ultra`. Wszystkie opcje: `qoc --h
 | `src/include/qoc/qoc_encode.hpp` | pakowanie |
 | `src/include/qoc/qoc_archive.hpp` | foldery |
 | `src/include/qoc/qoc_crypt.hpp` | szyfrowanie hasłem |
-| `src/include/qoc/rans.hpp` | skracanie bajtów, z dokładnym opisem |
+| `src/include/qoc/huffman.hpp` | skracanie bajtów kodami Huffmana, z dokładnym opisem |
 | `src/include/qoc/bytes.hpp` | czytanie i pisanie liczb, suma kontrolna |
 | `src/src/main.cpp` | program `qoc` |
 | `tests/test.cpp` | testy; `qoc_test 30000` robi więcej losowych prób |
@@ -47,7 +47,7 @@ Tryby od najszybszego: `fast`, `high`, `max`, `ultra`. Wszystkie opcje: `qoc --h
 
 ## Szyfrowanie hasłem
 
-    qoc compress zdjecia zdjecia.qoc -r -P
+    qoc compress zdjecia zdjecia.qoc -P
 
 Program sam pyta o hasło, także przy `decompress` i `list`. Ze skryptu można je podać na wejściu: `echo hasło | qoc ...`. Zaszyfrowane jest wszystko, także nazwy plików. Widać tylko, że to plik QOC, i jego wielkość.
 
@@ -62,7 +62,7 @@ Klucz powstaje z hasła przez Argon2id (256 MiB pamięci, 3 przebiegi), a dane s
     #include <qoc/qoc_encode.hpp>
 
     qoc::Settings s;
-    s.rans = true;
+    s.level = qoc::Level::High;
     qoc::Bytes packed = qoc::encode(data, s);
 
     auto data = qoc::decode(packed);   // std::expected: dane albo opis błędu
@@ -94,7 +94,7 @@ Anything other than the default unit without a filter must win by at least 3%, b
 
 A new chunk starts with an empty memory for short repeats, so splitting has a price. A piece joins the previous area if that area's settings are at most about 6% worse for it than its own. Areas larger than the chunk limit are then split into equal parts, so that all threads get the same amount of work. The limit is 4 MB, or 8 MB for `ultra` and for folders in `fast`.
 
-Except in `fast`, chunks are linked: a chunk may copy from the chunks before it, up to 256 MB at a time. This keeps many threads busy without losing distant repeats. Distances above 16 MB need 4 bytes; a chunk switches to them only when it has such a repeat.
+Except in `fast`, chunks are linked: a chunk may copy from the chunks before it, up to 256 MB at a time. This keeps many threads busy without losing distant repeats. Distances take 1, 2 or 4 bytes.
 
 ### 3. Find repeats
 
@@ -102,8 +102,8 @@ Except in `fast`, chunks are linked: a chunk may copy from the chunks before it,
 |---|---|
 | `fast` | one hash table that remembers the last place with the same first bytes; takes growing steps when nothing matches |
 | `high` | tables for the first 3, 4 and 8 bytes, plus links to up to 16 older places; also takes growing steps, but later than `fast` |
-| `max` | the same tables as `high`; what makes it better is how it chooses the blocks (step 4) |
-| `ultra` | a binary tree sorted by content, up to 24 steps deep |
+| `max` | the same kind of tables, but larger; what makes it better is mostly how it chooses the blocks (step 4) |
+| `ultra` | a binary tree sorted by content, up to 24 steps deep; it also covers the last 2 MB before the chunk |
 
 These searches only look inside one chunk. Long repeats from earlier chunks are found by a separate, very fast pass over all linked chunks. It remembers about every fourth place, chosen by content instead of position, so two copies of the same data always share remembered places. In a folder, files are sorted by extension, which puts similar data close together.
 
@@ -115,7 +115,7 @@ Walking down the tree compares the current data with places that are more and mo
 
 `max` and `ultra` look for the cheapest sequence of blocks, like the shortest route on a map. Positions are cities, blocks are roads, and the length of a road is its cost in bits:
 
-1. Pack the chunk in `fast` mode and count the bytes in each rANS stream. A frequent byte is cheap, a rare one is expensive.
+1. Pack the chunk in `fast` mode and count the bytes in each stream. A frequent byte is cheap, a rare one is expensive.
 2. Go through the data in windows of 16384 units. At each position try DATA, DIFF, COPY with one of the two remembered distances and every COPY the search finds, also shortened ones. Keep only the cheapest way to reach each position.
 3. Read the best route backwards and write its blocks.
 4. Count the bytes just written and update the costs, so they follow the data. Older counts slowly fade.
@@ -124,9 +124,13 @@ A copy of 64 units or more is taken at once without trying shorter ones. Positio
 
 ### 5. Shorten the bytes
 
-With `-r` the parts of the blocks go to separate streams, and each stream is packed with rANS in portions of 65536 bytes. The exact layout is in the specification, and `rans.hpp` explains how rANS works. If a chunk does not get smaller, it is stored unchanged.
+The parts of the blocks go to separate streams, and each stream is packed with Huffman codes in portions of 65536 bytes. The exact layout is in the specification, and `huffman.hpp` explains how the codes work. If a chunk does not get smaller, it is stored unchanged. An earlier version used rANS here. It made files up to 2% smaller, but unpacked the streams three times slower.
 
-New units go to one stream or to 16, chosen by the same byte of the previous unit. Neighbouring pixels and sound samples are similar, so each of the 16 streams holds bytes close to each other. The encoder estimates both sizes and picks the smaller one; small chunks usually keep one stream, because every stream needs its own table. Reading from 16 streams is slower, so `fast` and `high` use them only when they save at least 5% of these bytes.
+New units go to one stream or to 16, chosen by the same byte of the previous unit. Neighbouring pixels and sound samples are similar, so each of the 16 streams holds bytes close to each other. The encoder estimates both sizes. Reading from 16 streams is slower, so `fast` and `high` use them only when the whole chunk gets at least 2% smaller.
+
+### Unpacking on many cores
+
+Each chunk is unpacked by one thread. `fast` does not link chunks, so all of them can be unpacked at once. In linked chunks a copy from the end of an earlier chunk would make a thread wait until that chunk is almost finished. `high` and `max` therefore leave out copies that would mean waiting for more than a quarter of a chunk, unless they cover more than 5% of the chunk. Files grow by about 1%, but according to our simulation unpacking on 4 or more cores becomes 2 to 3 times faster than on one, instead of 1.3 times. `ultra` takes every copy it finds, so it gains little from more cores.
 
 ### How it compares with other programs
 
@@ -141,39 +145,39 @@ Nine test inputs together: code, a program, records, photos, music, raw video an
 | brotli -9 | 31.6% | 3.8 MB/s | 283 MB/s |
 | xz -6 | 28.0% | 2.1 MB/s | 68 MB/s |
 | RAR solid | 26.5% | 7.2 MB/s | 181 MB/s |
-| **qoc fast** | 32.4% | 58 MB/s | 254 MB/s |
-| **qoc high** | 26.1% | 25 MB/s | 313 MB/s |
-| **qoc max** | 24.7% | 12 MB/s | 288 MB/s |
-| **qoc ultra** | 24.0% | 5.3 MB/s | 272 MB/s |
+| **qoc fast** | 32.4% | 48 MB/s | 308 MB/s |
+| **qoc high** | 26.3% | 20 MB/s | 357 MB/s |
+| **qoc max** | 24.8% | 8.3 MB/s | 329 MB/s |
+| **qoc ultra** | 24.0% | 4.2 MB/s | 326 MB/s |
 
-The advantage comes from raw pixels, sound, video and records. For code `zstd -19` makes smaller files (17.0% against 19.8% for `qoc high`) and unpacks faster. On the three folders `zstd -19 --long=27` and `qoc ultra` are close: 27.3%, 31.9% and 15.9% against 27.5%, 32.2% and 16.3%. A format made for one kind of data also wins: FLAC packs the test music to 33%, `qoc high` to 45%.
+The advantage comes from raw pixels, sound, video and records. For code `zstd -19` makes smaller files (17.0% against 20.1% for `qoc high` and 17.3% for `qoc ultra`) and unpacks faster. On the three folders `zstd -19 --long=27` and `qoc ultra` are close: 27.3%, 31.9% and 15.9% against 27.5%, 32.1% and 16.3%. A format made for one kind of data also wins: FLAC packs the test music to 33%, `qoc high` to 45%.
 
 ### Where the time goes
 
-Share of the packing time, measured on a folder with Python code, libraries and fonts (matplotlib, 24 MB) with `-r` on one thread:
+Share of the packing time, measured on a folder with Python code, libraries and fonts (matplotlib, 24 MB) on one thread:
 
 | Step | `fast` | `high` | `max` | `ultra` |
 |---|---|---|---|---|
-| Choose the settings | 24% | 14% | 14% | 7% |
-| Find repeats and choose the blocks | 55% | 70% | 75% | 89% |
-| of which: walking down the tree | – | – | – | 53% |
-| Find distant repeats | – | 7% | 4% | 2% |
-| rANS | 14% | 5% | 3% | 1% |
-| Everything else | 7% | 4% | 4% | 1% |
+| Choose the settings | 24% | 16% | 18% | 10% |
+| Find repeats and choose the blocks | 58% | 66% | 70% | 84% |
+| of which: walking down the tree | – | – | – | 57% |
+| Find distant repeats | – | 11% | 5% | 2% |
+| Huffman codes | 13% | 4% | 2% | 1% |
+| Everything else | 5% | 3% | 5% | 3% |
 
 ### What makes the file small
 
-How many percentage points the packed size grows in `high` with `-r` when one element is switched off:
+How many percentage points the packed size grows in `high` when one element is switched off:
 
 | Element | Code | Program | Photos | Music (WAV) | Raw video | Folder |
 |---|---|---|---|---|---|---|
-| Size with everything | 19.8% | 35.0% | 50.8% | 44.8% | 21.0% | 30.5% |
-| rANS | +4.4 | +7.9 | +14.2 | +13.6 | +4.9 | +5.6 |
-| Filters | 0 | +5.7 | +4.6 | +32.5 | 0 | 0 |
-| Linked chunks | +0.5 | +0.3 | 0 | 0 | +8.4 | +1.6 |
-| 16 streams for new units | +0.1 | +0.9 | +3.4 | +2.9 | +0.8 | 0 |
-| DIFF | 0 | 0 | +3.1 | +0.8 | +0.8 | 0 |
-| COPY2 | +0.1 | +0.4 | 0 | 0 | +0.3 | +0.4 |
+| Size with everything | 20.1% | 35.1% | 51.0% | 45.4% | 21.0% | 30.5% |
+| Huffman codes | +4.3 | +7.8 | +14.0 | +13.0 | +4.8 | +5.7 |
+| Filters | 0 | +5.8 | +4.6 | +32.0 | 0 | 0 |
+| Linked chunks | +0.3 | +0.3 | 0 | 0 | +8.4 | +1.4 |
+| 16 streams for new units | 0 | +0.9 | +3.3 | +2.7 | +0.8 | +0.1 |
+| DIFF | 0 | 0 | +3.4 | +0.8 | +1.2 | 0 |
+| COPY2 | +0.1 | +0.5 | 0 | 0 | +0.1 | +0.4 |
 
 ### What the packed file consists of
 

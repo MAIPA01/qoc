@@ -4,8 +4,8 @@
 //
 //   plik = nagłówek (12 bajtów) + chunki
 //
-//   Dane dzielimy na niezależne chunki. Każdy może mieć inną wielkość, bo nowy zaczyna
-//   się tam, gdzie zmienia się rodzaj danych. Chunk ma własny nagłówek (16 bajtów):
+//   Dane dzielimy na chunki. Każdy może mieć inną wielkość, bo nowy zaczyna
+//   się tam, gdzie zmienia się rodzaj danych. Chunk ma własny nagłówek (18 bajtów):
 //     size   ile danych jest w chunku
 //     unit   wielkość jednostki, czyli po ile bajtów liczymy (1..255)
 //     filter przekształcenie danych przed pakowaniem: brak, x86, delta, bajt jednostki, bajt jednostki i krok,
@@ -20,16 +20,15 @@
 //   011snnnn   DIFF   n+1 jednostek podobnych do wcześniejszych, po 4 bity na bajt
 //                     s = 0: podobne do poprzedniej, s = 1: do tej sprzed `step` jednostek
 //   1kknnnnn   COPY   skopiuj n+1 jednostek, które były już wcześniej
-//                     kk to liczba bajtów odległości: 1, 2 albo 3
+//                     kk = 1, 2, 3: odległość zajmuje 1, 2 albo 4 bajty
 //                     kk = 0: odległość taka sama jak w poprzednim COPY
 //
 // Gdy n ma same jedynki, za pierwszym bajtem stoi jeszcze bajt `extra` i dodaje się go do
 // liczby jednostek. Przy krótszych blokach tego bajtu nie ma.
 //
-// Części bloków trafiają do pliku na jeden z dwóch sposobów:
-//   bez rANS   wszystkie po kolei, do jednego ciągu bajtów (najszybciej)
-//   z rANS     każdy rodzaj części do osobnego ciągu, a każdy ciąg jest potem skracany.
-//              Osobno, bo np. pierwsze bajty bloków są podobne do siebie, a nie do danych.
+// Każdy rodzaj części bloków trafia do osobnego ciągu: pierwsze bajty do jednego, odległości do
+// innego, nowe dane do jeszcze innego. W takim ciągu bajty są do siebie podobne, więc dobrze się
+// skracają kodami Huffmana, patrz huffman.hpp.
 //
 // W tym pliku jest format i rozpakowanie:   qoc::decode(plik)
 // Pakowanie jest w qoc_encode.hpp:          qoc::encode(dane, ustawienia)
@@ -46,24 +45,25 @@
 #include <utility>
 
 #include <qoc/bytes.hpp>
-#include <qoc/rans.hpp>
+#include <qoc/huffman.hpp>
 
 namespace qoc {
 
 constexpr std::string_view magic = "qoc";
-constexpr size_t headerSize = 12, chunkHeaderSize = 16;
+constexpr size_t headerSize = 12, chunkHeaderSize = 18;
 constexpr size_t maxUnit = 255;
 constexpr size_t maxChunk = 64u << 20;
 
 enum Tag : Byte { Data = 0b00'000000, Copy2 = 0b010'00000, Diff = 0b011'00000, Copy = 0b1'0000000 };
 
-// Rodzaje części bloków, czyli osobne ciągi przy rANS.
-//   Po DATA prawie nigdy nie stoi drugi DATA, więc następny pierwszy bajt łatwiej odgadnąć.
-//   Dlatego ma osobny ciąg. Tak samo osobno idzie każdy bajt odległości każdej wielkości.
-enum Part { Tags, TagsAfterData, Extra, Differences, Distance1, Distance2, Distance3 = Distance2 + 2, Fresh = Distance3 + 4, partCount };
+// Rodzaje części bloków. Każdy ma osobny ciąg, a odległości nawet osobny dla każdego bajtu.
+// Po DATA prawie nigdy nie stoi drugi DATA, więc następny pierwszy bajt łatwiej odgadnąć i też ma swój ciąg.
+enum Part { Tags, TagsAfterData, Extra, Differences, Distance1, Distance2, Distance4 = Distance2 + 2, Fresh = Distance4 + 4, partCount };
 
-// Ciąg dla bajtu numer `i` (od najmłodszego) w odległości zapisanej na `size` bajtach.
-constexpr Part distancePart(size_t size, size_t i) { return Part((size == 1 ? Distance1 : size == 2 ? Distance2 : Distance3) + i); }
+// Na ilu bajtach jest odległość w bloku COPY z danym polem kk?
+constexpr std::array<size_t, 4> distanceBytes{0, 1, 2, 4};
+// Ciąg dla bajtu numer `i` tej odległości, od najmłodszego.
+constexpr Part distancePart(size_t kk, size_t i) { return Part((kk == 1 ? Distance1 : kk == 2 ? Distance2 : Distance4) + i); }
 
 // Nowe jednostki z DATA mogą trafić do jednego ciągu albo do 16. Wtedy ciąg wybiera bajt leżący
 // w tym samym miejscu poprzedniej jednostki, a dokładnie jego 4 starsze bity: sąsiednie piksele
@@ -74,8 +74,7 @@ constexpr size_t kindOf(Byte neighbour) { return neighbour >> 4; }
 constexpr size_t maxData = 64;
 constexpr size_t maxCount = 287;      // COPY, COPY2: 32 + extra
 constexpr size_t maxDiffCount = 271;  // DIFF: 16 + extra
-constexpr size_t maxDistance = 1u << 24;                  // na 3 bajtach
-constexpr size_t maxWideDistance = ~std::uint32_t{0};     // na 4 bajtach, patrz ChunkSettings::wide
+constexpr size_t maxDistance = ~std::uint32_t{0};
 
 enum class Filter : Byte { None, X86, Delta, UnitByte, UnitByteStep, Predict16 };
 
@@ -87,7 +86,6 @@ struct ChunkSettings {
     size_t phase = 0;  // UnitByte: który bajt jednostki odejmujemy; Predict16: od którego bajtu zaczynają się liczby
     bool splitFresh = false;  // nowe jednostki w 16 ciągach, patrz kindOf
     bool linked = false;      // może kopiować z wcześniejszych chunków
-    bool wide = false;        // największe odległości zajmują 4 bajty zamiast 3
     bool operator==(const ChunkSettings&) const = default;
 };
 
@@ -97,46 +95,38 @@ struct ChunkSettings {
 // bo zmienia tylko liczby, których najstarszy bajt to 00 albo FF.
 //
 // Ile bajtów rozkazu stoi przed odległością? 0: to nie jest taki rozkaz.
-inline size_t x86Opcode(const Byte* code) {
-    if ((code[0] & 0xFE) == 0xE8) return 1;                         // E8 i E9: wywołanie i skok
-    if (code[0] == 0x0F && (code[1] & 0xF0) == 0x80) return 2;      // 0F 80 do 0F 8F: skok z warunkiem
-    if ((code[0] & 0xF8) == 0x48 && (code[2] & 0xC7) == 0x05)       // 48 do 4F: rozkaz na danych pod adresem
-        for (const Byte known : {0x8B, 0x8D, 0x89, 0x3B, 0x03})     // mov, lea, mov, cmp, add
-            if (code[1] == known) return 3;
-    return 0;
+constexpr Byte x86Opcode(Byte a, Byte b, Byte c) {
+    const bool jump = (a & 0xFE) == 0xE8;                                                                // E8 i E9: wywołanie i skok
+    const bool jumpIf = (a == 0x0F) & ((b & 0xF0) == 0x80);                                              // 0F 80 do 0F 8F: skok z warunkiem
+    const bool known = (b == 0x8B) | (b == 0x8D) | (b == 0x89) | (b == 0x3B) | (b == 0x03);              // mov, lea, mov, cmp, add
+    const bool address = ((a & 0xF8) == 0x48) & known & ((c & 0xC7) == 0x05);                            // 48 do 4F: rozkaz na danych pod adresem
+    return static_cast<Byte>(jump | jumpIf << 1 | address * 3);
 }
 inline void x86Filter(std::span<Byte> data, bool forward) {
-    // Najpierw zaznaczamy w 64 kolejnych miejscach, gdzie może być taki rozkaz. Tę prostą pętlę kompilator
-    // zamienia na działania na wielu bajtach naraz. Potem patrzymy już tylko na zaznaczone miejsca.
+    // Najpierw w 64 kolejnych miejscach zapisujemy wynik x86Opcode. Tę prostą pętlę bez `if` kompilator zamienia
+    // na działania na wielu bajtach naraz. Potem idziemy już tylko po miejscach, gdzie wynik nie jest zerem.
     constexpr size_t block = 64;
-    std::array<Byte, block> marks;
+    std::array<Byte, block> found;
     const size_t end = data.size() < 7 ? 0 : data.size() - 6;  // rozkaz i liczba muszą się zmieścić
     size_t next = 0;  // miejsca przed tym już obsłużone
     for (size_t start = 0; start < end; start += block) {
         const size_t count = std::min(block, end - start);
         const Byte* code = &data[start];
-        for (size_t k = 0; k < count; ++k) {
-            const Byte a = code[k], b = code[k + 1], d = code[k + 2];
-            marks[k] = ((a & 0xFE) == 0xE8) | ((a == 0x0F) & ((b & 0xF0) == 0x80)) | (((a & 0xF8) == 0x48) & ((d & 0xC7) == 0x05));
-        }
-        for (size_t k = 0; k < count; ++k) {
-            if (k % 8 == 0 && k + 8 <= count && load<std::uint64_t>(&marks[k]) == 0) {
-                k += 7;
-                continue;
-            }
-            size_t i = start + k;
-            if (!marks[k] || i < next) continue;
-            const size_t before = x86Opcode(&data[i]);
-            if (before == 0) continue;
-            i += before;
-            const auto jump = load<std::uint32_t>(&data[i]);
-            if (jump >> 24 == 0x00 || jump >> 24 == 0xFF) {
+        for (size_t k = 0; k < count; ++k) found[k] = x86Opcode(code[k], code[k + 1], code[k + 2]);
+        for (size_t group = 0; group < count; group += 8) {
+            auto marks = load<std::uint64_t>(&found[group]);
+            if (count - group < 8) marks &= (std::uint64_t{1} << 8 * (count - group)) - 1;
+            for (; marks != 0; marks &= ~(std::uint64_t{255} << std::countr_zero(marks) / 8 * 8)) {
+                const size_t k = group + static_cast<size_t>(std::countr_zero(marks)) / 8;
+                if (start + k < next) continue;
+                const size_t i = start + k + found[k];
+                const auto jump = load<std::uint32_t>(&data[i]);
                 const auto position = static_cast<std::uint32_t>(i);
-                auto changed = (forward ? jump + position : jump - position) & 0x01FFFFFF;
-                if (changed >> 24) changed |= 0xFF000000;
-                for (int b = 0; b < 4; ++b) data[i + b] = static_cast<Byte>(changed >> (8 * b));
+                const std::uint32_t changed = ((forward ? jump + position : jump - position) & 0x01FFFFFF) << 7;
+                // Najstarszy bajt ma być zawsze 00 albo FF, więc powtarzamy w nim bit 24.
+                if (jump >> 24 == 0x00 || jump >> 24 == 0xFF) store(&data[i], static_cast<std::uint32_t>(static_cast<std::int32_t>(changed) >> 7));
+                next = i + 4;  // zawsze, żeby w obie strony trafiać w te same miejsca
             }
-            next = i + 4;  // zawsze, żeby w obie strony trafiać w te same miejsca
         }
     }
 }
@@ -215,8 +205,10 @@ private:
 // bo to szybsze niż pilnowanie dokładnej długości; nadmiar zaraz i tak nadpiszą następne bloki.
 inline void copyBack(Byte* target, size_t back, size_t bytes, size_t room) {
     const Byte* source = target - back;
-    if (back >= 16 && bytes + 16 <= room) {
-        for (size_t i = 0; i < bytes; i += 16) std::memcpy(target + i, source + i, 16);
+    if (back >= 16 && bytes + 32 <= room) {
+        std::memcpy(target, source, 16);  // większość kopii ma do 32 bajtów, więc to zwykle wszystko
+        std::memcpy(target + 16, source + 16, 16);
+        for (size_t i = 32; i < bytes; i += 16) std::memcpy(target + i, source + i, 16);
     } else if (back >= bytes) {
         std::memcpy(target, source, bytes);
     } else if (back == 1) {
@@ -238,134 +230,201 @@ inline void addDifferences(Byte* target, const Byte* source, const Byte* packed,
     }
 }
 
-// Odtwarza bloki jednego chunka. Z rANS każda część bloków ma swój strumień, a bez niego wszystkie
-// czytają po kolei z tego samego.
-template <bool Rans>
-bool decodeBlocks(std::span<Reader> streams, std::span<Byte> out, const ChunkSettings& c, size_t before, auto&& needEarlier, auto&& ready) {
-    // Kopie w zmiennych lokalnych, żeby kompilator mógł je trzymać w rejestrach.
-    Reader tags = streams[0], afterDataTags, extra, differences, near, middle0, middle1, far0, far1, far2, far3;
-    std::array<Reader, freshKinds> fresh;
-    if constexpr (Rans) {
-        afterDataTags = streams[TagsAfterData], extra = streams[Extra], differences = streams[Differences], near = streams[Distance1];
-        middle0 = streams[Distance2], middle1 = streams[Distance2 + 1];
-        far0 = streams[Distance3], far1 = streams[Distance3 + 1], far2 = streams[Distance3 + 2], far3 = streams[Distance3 + 3];
-        std::ranges::copy(streams.subspan(Fresh), fresh.begin());
+// Ciągi jednego chunka po rozpakowaniu. Za każdym leży jeszcze huffman::spare zer.
+struct Streams {
+    std::array<Bytes, Fresh + freshKinds> bytes;
+    std::vector<std::uint16_t> distance2;  // odległości złożone z osobnych ciągów
+    std::vector<std::uint32_t> distance4;
+
+    size_t size(size_t part) const { return bytes[part].size() - huffman::spare; }
+    const Byte* at(size_t part) const { return bytes[part].data(); }
+
+    bool unpack(View in, size_t chunkSize, bool splitFresh) {
+        Reader packed(in);
+        for (size_t i = 0; i < Fresh + freshKinds; ++i) {
+            if (i > Fresh && !splitFresh) bytes[i].assign(huffman::spare, 0);
+            else if (!huffman::unpack(packed, bytes[i], 2 * chunkSize)) return false;
+        }
+        if (size(Distance2 + 1) != size(Distance2)) return false;
+        for (size_t i = 1; i < 4; ++i) if (size(Distance4 + i) != size(Distance4)) return false;
+        distance2.resize(bytes[Distance2].size());
+        distance4.resize(bytes[Distance4].size());
+        const Byte *a = at(Distance2), *b = at(Distance2 + 1);
+        for (size_t i = 0; i < distance2.size(); ++i) distance2[i] = static_cast<std::uint16_t>(a[i] | b[i] << 8);
+        const Byte *c = at(Distance4), *d = at(Distance4 + 1), *e = at(Distance4 + 2), *f = at(Distance4 + 3);
+        for (size_t i = 0; i < distance4.size(); ++i) distance4[i] = c[i] | d[i] << 8 | e[i] << 16 | std::uint32_t{f[i]} << 24;
+        return packed.finished();
     }
-    auto from = [&](Reader& stream) -> Reader& {
-        if constexpr (Rans) return stream;
-        else return tags;
+};
+
+// Odtwarza bloki jednego chunka. `Fixed` to wielkość jednostki znana już przy kompilacji (szybszy kod) albo 0.
+//
+// Na zmianę: odczytaj do 64 bloków, potem je wykonaj. Dlaczego nie po jednym?
+//   - Znając kilkadziesiąt odległości naprzód, możemy poprosić pamięć o dane, z których zaraz skopiujemy.
+//     Inaczej procesor czekałby na nie przy prawie każdej kopii.
+//   - Procesor zgaduje, którą stroną `if` pójdzie program, a pomyłka kosztuje go tyle co kilkanaście działań.
+//     Rodzaju następnego bloku nie da się zgadnąć. Dlatego czytamy zawsze tak samo: nowe jednostki (może być
+//     ich zero), a potem kopia, i wybieramy wartości bez `if`.
+template <size_t Fixed>
+bool decodeBlocks(const Streams& streams, std::span<Byte> out, const ChunkSettings& c, size_t before, auto&& needEarlier, auto&& ready) {
+    const size_t unit = Fixed ? Fixed : c.unit;
+    const size_t end = out.size() - out.size() % unit;
+
+    // Miejsca, w których czytamy ciągi. Kończą się razem z chunkiem, co sprawdzamy po każdej grupie bloków:
+    // w jednej grupie najwyżej wejdziemy w zera, które leżą za ciągiem.
+    const Byte *tags = streams.at(Tags), *tagsAfterData = streams.at(TagsAfterData), *extra = streams.at(Extra), *near = streams.at(Distance1);
+    const Byte *const endTags = tags + streams.size(Tags), *const endAfterData = tagsAfterData + streams.size(TagsAfterData), *const endExtra = extra + streams.size(Extra), *const endNear = near + streams.size(Distance1);
+    const std::uint16_t *middle = streams.distance2.data(), *const endMiddle = middle + streams.size(Distance2);
+    const std::uint32_t *far = streams.distance4.data(), *const endFar = far + streams.size(Distance4);
+    View differences(streams.at(Differences), streams.size(Differences));
+    std::array<const Byte*, freshKinds> fresh, endFresh;
+    for (size_t k = 0; k < freshKinds; ++k) fresh[k] = streams.at(Fresh + k), endFresh[k] = fresh[k] + streams.size(Fresh + k);
+
+    // Co zrobić: wziąć `data` nowych bajtów, a potem skopiować `length` bajtów leżących `back` bajtów wcześniej.
+    struct Step {
+        size_t data, length, back;
+        bool diff;  // do skopiowanych bajtów dodać różnice
+    };
+    constexpr size_t group = huffman::spare;
+    std::array<Step, group> steps;
+    size_t planned = 0;  // tyle bajtów obejmują odczytane bloki
+    size_t lastDistance = 1, secondDistance = 1;  // ostatnia i przedostatnia odległość z COPY
+    bool afterData = false;  // poprzednia grupa skończyła się na DATA
+
+    auto readStep = [&](Step& step) {
+        size_t tag = afterData ? *tagsAfterData++ : *tags++;
+        const bool isData = tag < 64;
+        const size_t data = isData ? (tag + 1) * unit : 0;
+        step = {data, 0, 0, false};
+        if (data > end - planned) return false;
+        planned += data;
+        afterData = false;
+        const size_t next = *tagsAfterData;
+        if (isData && (next < 64 || planned == end)) {  // rzadko: drugi DATA albo koniec chunka
+            afterData = true;
+            return true;
+        }
+        tagsAfterData += isData;
+        tag = isData ? next : tag;
+
+        const size_t kind = tag >> 5;  // 2: COPY2, 3: DIFF, 4-7: COPY z polem kk od 0 do 3
+        size_t distance, count;
+        if (kind == 3) {
+            distance = tag & 16 ? c.step : 1;
+            count = (tag & 15) + 1;
+            if (count == 16) count += *extra++;
+        } else {
+            count = (tag & 31) + 1;
+            const bool longer = count == 32;
+            count += longer ? *extra : 0;
+            extra += longer;
+
+            // Wybór z tabeli, a nie przez `?:`, bo niektóre kompilatory zrobiłyby z niego `if`.
+            distance = std::array<size_t, 6>{secondDistance, 0, lastDistance, size_t{*near} + 1, size_t{*middle} + 1, size_t{*far} + 1}[kind - 2];
+            near += kind == 5;
+            middle += kind == 6;
+            far += kind == 7;
+            secondDistance = std::array{lastDistance, secondDistance}[kind == 4];
+            lastDistance = distance;
+        }
+        const size_t length = count * unit, back = distance * unit;
+        if (length > end - planned || back > before + planned) return false;
+        step = {data, length, back, kind == 3};
+        prefetch(out.data() + planned - back);
+        planned += length;
+        return true;
     };
 
-    const size_t unit = c.unit;
-    const size_t end = out.size() - out.size() % unit;
-    size_t lastDistance = 1, secondDistance = 1;  // ostatnia i przedostatnia odległość z COPY
-    bool afterData = false;
-
-    auto takeFresh = [&](size_t to, size_t bytes) {
+    size_t to = 0;  // tyle bajtów już gotowych
+    auto takeFresh = [&](size_t bytes) {
         Byte* target = out.data() + to;
         if (!c.splitFresh) {
-            Reader& stream = from(fresh[0]);
-            const bool roomy = bytes <= 64 && stream.left() >= 64 && out.size() - to >= 64;
-            const View taken = stream.take(bytes);
-            if (roomy) std::memcpy(target, taken.data(), 64);  // stała długość jest szybsza, nadmiar nadpiszą następne bloki
-            else std::ranges::copy(taken, target);
-        } else if (unit == 1) {
-            size_t previous = to > 0 ? target[-1] : 0;
-            for (size_t i = 0; i < bytes; ++i) target[i] = static_cast<Byte>(previous = fresh[previous >> 4].byte());
+            if (bytes > static_cast<size_t>(endFresh[0] - fresh[0])) return false;
+            // Zawsze kopiujemy 16 bajtów, bo stała liczba jest szybsza, a nadmiar zaraz nadpiszą następne bloki.
+            if (out.size() - to >= bytes + 16) {
+                std::memcpy(target, fresh[0], 16);
+                for (size_t i = 16; i < bytes; i += 16) std::memcpy(target + i, fresh[0] + i, 16);
+            } else {
+                std::copy_n(fresh[0], bytes, target);
+            }
+            fresh[0] += bytes;
         } else {
-            for (size_t i = 0; i < bytes; ++i) target[i] = static_cast<Byte>(fresh[kindOf(to + i >= unit ? *(target + i - unit) : 0)].byte());
+            for (size_t i = 0; i < bytes; ++i) {
+                const size_t kind = kindOf(to + i >= unit ? *(target + i - unit) : 0);
+                if (fresh[kind] == endFresh[kind]) return false;
+                target[i] = *fresh[kind]++;
+            }
         }
+        to += bytes;
+        return true;
+    };
+    auto copy = [&](const Step& step) {
+        Byte* target = out.data() + to;
+        if (step.back > to) {  // sięga do wcześniejszego chunka, więc może trzeba poczekać
+            needEarlier(step.back - to, step.back > to + step.length ? step.back - to - step.length : 0);
+            copyBack(target, step.back, step.length, step.length);  // dokładnie, bo dalej może jeszcze pisać inny wątek
+        } else {
+            copyBack(target, step.back, step.length, end - to);
+        }
+        to += step.length;
+    };
+    auto applyDiff = [&](const Step& step) {
+        Byte* target = out.data() + to;
+        const size_t used = (step.length + 1) / 2;
+        if (used > differences.size()) return false;
+        if (step.back > to) needEarlier(step.back - to, step.back > to + step.length ? step.back - to - step.length : 0);
+        if (step.back >= 16 && step.back <= to && end - to >= step.length + 16) addDifferences(target, target - step.back, differences.data(), step.length);
+        else for (size_t i = 0; i < step.length; ++i) target[i] = static_cast<Byte>((target - step.back)[i] + (differences[i / 2] >> (i % 2 * 4) & 15) - 8);
+        differences = differences.subspan(used);
+        to += step.length;
+        return true;
     };
 
     size_t announced = 0;
-    for (size_t to = 0; to < end;) {
-        const size_t first = afterData ? from(afterDataTags).byte() : tags.byte();
-        afterData = first < 64;
-        if (afterData) {  // DATA
-            const size_t bytes = (first + 1) * unit;
-            if (bytes > end - to) return false;
-            takeFresh(to, bytes);
-            to += bytes;
-            continue;
-        }
-
-        const Tag tag = first >= 128 ? Copy : Tag(first & 0b111'00000);
-        const size_t field = tag == Diff ? 15 : 31;
-        size_t count = (first & field) + 1;  // ile jednostek
-        if (count > field) count += from(extra).byte();
-
-        size_t distance = 1;  // skąd kopiować: ile jednostek wstecz
-        if (tag == Copy) {
-            const size_t distanceSize = first >> 5 & 3;
-            if (distanceSize > 0) {
-                secondDistance = lastDistance;
-                if (distanceSize == 1) lastDistance = 1 + from(near).byte();
-                if (distanceSize == 2) lastDistance = 1 + from(middle0).byte(), lastDistance += from(middle1).byte() << 8;
-                if (distanceSize == 3) {
-                    lastDistance = 1 + from(far0).byte(), lastDistance += from(far1).byte() << 8, lastDistance += from(far2).byte() << 16;
-                    if (c.wide) lastDistance += from(far3).byte() << 24;
-                }
+    while (planned < end) {
+        size_t count = 0;
+        while (count < group && planned < end) if (!readStep(steps[count++])) return false;
+        if (tags > endTags || tagsAfterData > endAfterData || extra > endExtra || near > endNear || middle > endMiddle || far > endFar) return false;
+        for (const Step& step : std::span(steps).first(count)) {
+            if ((!c.splitFresh || step.data > 0) && !takeFresh(step.data)) return false;
+            if (step.diff) {
+                if (!applyDiff(step)) return false;
+            } else {
+                copy(step);
             }
-            distance = lastDistance;
-        } else if (tag == Copy2) {
-            std::swap(lastDistance, secondDistance);
-            distance = lastDistance;
-        } else if (first & 16) {
-            distance = c.step;
         }
-
-        const size_t bytes = count * unit, back = distance * unit;
-        if (bytes > end - to) return false;
-        if (back > to) {
-            if (back > before + to) return false;
-            needEarlier(back - to, back > to + bytes ? back - to - bytes : 0);
-        }
-        Byte* target = &out[to];
-        if (tag == Diff) {
-            Reader& stream = from(differences);
-            const bool roomy = back >= 16 && back <= to && stream.left() >= bytes / 2 + 8 && end - to >= bytes + 16;
-            const View packed = stream.take((bytes + 1) / 2);
-            if (packed.empty()) return false;
-            if (roomy) addDifferences(target, target - back, packed.data(), bytes);
-            else for (size_t i = 0; i < bytes; ++i) target[i] = static_cast<Byte>((target - back)[i] + (packed[i / 2] >> (i % 2 * 4) & 15) - 8);
-        } else {
-            // Do wcześniejszego chunka sięgamy dokładnie, bo dalej może jeszcze pisać inny wątek.
-            copyBack(target, back, bytes, back > to ? bytes : end - to);
-        }
-        to += bytes;
         if (to - announced >= 1 << 14) ready(announced = to);  // nie za często, bo to kosztuje
     }
-    takeFresh(end, out.size() - end);
 
     // Wszystko musi być przeczytane do końca.
-    const auto finished = [](const Reader& r) { return r.finished(); };
-    if constexpr (!Rans) return tags.finished();
-    for (const Reader& r : {tags, afterDataTags, extra, differences, near, middle0, middle1, far0, far1, far2, far3})
-        if (!r.finished()) return false;
-    return std::ranges::all_of(fresh, finished);
+    return takeFresh(out.size() - end) && tags == endTags && tagsAfterData == endAfterData && extra == endExtra && near == endNear && middle == endMiddle && far == endFar
+        && differences.empty() && fresh == endFresh;
+}
+
+// Dla częstych jednostek kompilator robi osobny, szybszy kod: woła job.operator()<Fixed>().
+inline auto withUnit(size_t unit, auto&& job) {
+    switch (unit) {
+    case 1: return job.template operator()<1>();
+    case 2: return job.template operator()<2>();
+    case 3: return job.template operator()<3>();
+    case 4: return job.template operator()<4>();
+    default: return job.template operator()<0>();
+    }
 }
 
 // Odtwarza dane jednego chunka, jeszcze bez cofania filtra. Zwraca false, gdy zawartość nie ma sensu.
 //   before             ile bajtów łańcucha leży w pamięci tuż przed `out`
 //   needEarlier(a, b)  czeka na bajty łańcucha, które leżą od a do b bajtów przed `out`
 //   ready(n)           ogłasza, że gotowe jest n bajtów `out`
-inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bool useRans, size_t before, auto&& needEarlier, auto&& ready) {
+inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, size_t before, auto&& needEarlier, auto&& ready) {
     if (in.size() == out.size()) {
         std::ranges::copy(in, out.begin());
         return true;
     }
-    Reader packed(in);
-    if (!useRans) return decodeBlocks<false>(std::span(&packed, 1), out, c, before, needEarlier, ready);
-
     // Wątek używa tej samej pamięci w kolejnych chunkach. Przydzielanie jej od nowa kosztuje dużo czasu.
-    thread_local std::array<Bytes, Fresh + freshKinds> parts;
-    std::array<Reader, Fresh + freshKinds> readers;
-    for (size_t i = 0; i < Fresh + (c.splitFresh ? freshKinds : 1); ++i) {
-        if (i == Distance3 + 3 && !c.wide) continue;  // tego ciągu nie ma
-        if (!rans::unpack(packed, parts[i], 2 * out.size())) return false;
-        readers[i] = Reader(parts[i]);
-    }
-    return packed.finished() && decodeBlocks<true>(readers, out, c, before, needEarlier, ready);
+    thread_local Streams streams;
+    if (!streams.unpack(in, out.size(), c.splitFresh)) return false;
+    return withUnit(c.unit, [&]<size_t Fixed>() { return decodeBlocks<Fixed>(streams, out, c, before, needEarlier, ready); });
 }
 
 inline void undoFilter(std::span<Byte> data, const ChunkSettings& c) {
@@ -376,24 +435,27 @@ inline void undoFilter(std::span<Byte> data, const ChunkSettings& c) {
     if (c.filter == Filter::Predict16) predict16Filter(data, c.step, c.phase, false);
 }
 
-// Plik zaszyfrowany hasłem ma flagi równe 4 i własny nagłówek. Opis i szyfrowanie są w qoc_crypt.hpp.
-constexpr size_t encryptedFlag = 4, encryptedHeaderSize = 36;
+// Co jest w pliku? Zapisane w nagłówku zaraz po "qoc".
+enum Content : Byte { Plain = 0, Folder = 1, Encrypted = 2 };
+
+// Plik zaszyfrowany hasłem ma własny nagłówek. Opis i szyfrowanie są w qoc_crypt.hpp.
+constexpr size_t encryptedHeaderSize = 36;
 constexpr std::uint64_t encryptedSize(std::uint64_t inside) {  // `inside`: wielkość pliku w środku
     return encryptedHeaderSize + inside + 16 * ((inside >> 20) + (inside % (1 << 20) != 0));
 }
 inline bool isEncrypted(View in) {
-    return in.size() >= encryptedHeaderSize && std::equal(magic.begin(), magic.end(), in.begin()) && in[magic.size()] == encryptedFlag;
+    return in.size() >= encryptedHeaderSize && std::equal(magic.begin(), magic.end(), in.begin()) && in[magic.size()] == Encrypted;
 }
 
 // Czy dane zaczynają się jak plik QOC: znaki "qoc" i flagi, z których używamy tylko dwóch bitów?
 inline bool hasHeader(View in) {
-    return in.size() >= headerSize && std::equal(magic.begin(), magic.end(), in.begin()) && in[magic.size()] <= 3;
+    return in.size() >= headerSize && std::equal(magic.begin(), magic.end(), in.begin()) && in[magic.size()] <= Folder;
 }
 
 // Czy to cały plik QOC, czy tylko jego początek? Pliki innego rodzaju uznaje za całe.
 inline bool isWhole(View in) {
     const size_t start = std::min(in.size(), magic.size());
-    if (start == magic.size() && in.size() > start && std::equal(magic.begin(), magic.end(), in.begin()) && in[start] == encryptedFlag)
+    if (start == magic.size() && in.size() > start && std::equal(magic.begin(), magic.end(), in.begin()) && in[start] == Encrypted)
         return isEncrypted(in) && in.size() >= encryptedSize(Reader(in.subspan(4)).number(8));
     if (in.size() >= headerSize ? !hasHeader(in) : !std::equal(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(start), magic.begin())) return true;
     Reader reader(in);
@@ -401,7 +463,7 @@ inline bool isWhole(View in) {
     const std::uint64_t size = reader.number(8);
     for (std::uint64_t done = 0; done < size && !reader.failed;) {
         const size_t bytes = reader.number(4), chunk = reader.number(4);
-        reader.take(8);
+        reader.take(chunkHeaderSize - 8);
         reader.take(bytes);
         if (chunk == 0 && !reader.failed) return true;  // uszkodzony, a nie urwany: błąd zgłosi open()
         done += chunk;
@@ -418,7 +480,6 @@ struct File {
         ChunkSettings settings;
         View content;
     };
-    bool rans = false;
     bool archive = false;  // dane to folder, patrz qoc_archive.hpp
     std::uint64_t size = 0;  // po rozpakowaniu
     std::vector<Chunk> chunks;
@@ -426,14 +487,14 @@ struct File {
 
 inline std::expected<File, std::string_view> open(View in) {
     if (in.size() < headerSize || !std::equal(magic.begin(), magic.end(), in.begin())) return std::unexpected("to nie jest plik QOC");
-    if (in[magic.size()] == encryptedFlag) return std::unexpected("plik jest zaszyfrowany hasłem");
+    if (in[magic.size()] == Encrypted) return std::unexpected("plik jest zaszyfrowany hasłem");
     if (!hasHeader(in)) return std::unexpected("plik zrobiła inna wersja QOC albo jest uszkodzony (flagi)");
 
     Reader reader(in.subspan(magic.size()));
     File file;
-    const size_t flags = reader.byte();
-    file.rans = flags & 1;
-    file.archive = flags & 2;
+    const size_t content = reader.byte();
+    if (content > Folder) return std::unexpected("to nie jest plik QOC");
+    file.archive = content == Folder;
     file.size = reader.number(8);
 
     std::uint64_t start = 0;
@@ -442,16 +503,16 @@ inline std::expected<File, std::string_view> open(View in) {
         const auto sum = static_cast<std::uint32_t>(reader.number(4));
         ChunkSettings c;
         c.unit = reader.byte();
-        const size_t filterByte = reader.byte(), filter = filterByte & 7;
+        const size_t filter = reader.byte();
         c.filter = static_cast<Filter>(filter);
-        c.wide = filterByte & 8;
-        c.splitFresh = filterByte & 16;
-        c.linked = filterByte & 32;
-        c.phase = filterByte >> 6;
+        c.phase = reader.byte();
+        const size_t flags = reader.byte();
+        c.linked = flags & 1;
+        c.splitFresh = flags & 2;
         c.step = reader.number(2);
         const bool unitByte = c.filter == Filter::UnitByte || c.filter == Filter::UnitByteStep;
         const bool phaseOk = unitByte ? (c.unit == 3 || c.unit == 4) && c.phase < c.unit : c.filter == Filter::Predict16 ? c.phase < 2 && c.step % 2 == 0 : c.phase == 0;
-        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 5 || !phaseOk || (c.splitFresh && !file.rans) || (c.linked && file.chunks.empty()) || c.step == 0) return std::unexpected("plik jest uszkodzony (nagłówek chunka)");
+        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 5 || flags > 3 || !phaseOk || (c.linked && file.chunks.empty()) || c.step == 0) return std::unexpected("plik jest uszkodzony (nagłówek chunka)");
         file.chunks.push_back({start, chunkSize, sum, c, reader.take(bytes)});
         start += chunkSize;
     }
@@ -478,7 +539,6 @@ inline std::expected<Bytes, std::string_view> decodeRange(const File& file, std:
     std::atomic<bool> ok = true;
     const size_t count = last - first + 1;
     auto pieceOf = [&](size_t i) { return std::span(out).subspan(file.chunks[first + i].start - start, file.chunks[first + i].size); };
-    auto check = [&](size_t i) { if (checksum(pieceOf(i)) != file.chunks[first + i].sum) ok = false; };
 
     // Najpierw wszystkie chunki bez cofania filtrów, bo następne mogą z nich kopiować. inParallel zaczyna
     // je po kolei, więc ten, na który czekamy, zawsze już pracuje albo jest gotowy.
@@ -495,16 +555,22 @@ inline std::expected<Bytes, std::string_view> decodeRange(const File& file, std:
                 if (earlier.start <= from) break;
             }
         };
+        // Bez filtra sumę liczymy od razu, dopóki dane są jeszcze w szybkiej pamięci procesora.
+        Checksum sum;
+        const auto ready = [&](size_t n) {
+            progress.set(i, n);
+            if (chunk.settings.filter == Filter::None) sum.add(pieceOf(i).first(n));
+        };
         const auto before = static_cast<size_t>(chunk.start - file.chunks[first + chain].start);
-        if (!decodeChunk(chunk.content, pieceOf(i), chunk.settings, file.rans, before, needEarlier, [&](size_t n) { progress.set(i, n); })) ok = false;
+        if (!decodeChunk(chunk.content, pieceOf(i), chunk.settings, before, needEarlier, ready)) ok = false;
         progress.set(i, chunk.size);  // także po błędzie, żeby nikt nie czekał bez końca
-        if (chunk.settings.filter == Filter::None) check(i);
+        if (chunk.settings.filter == Filter::None && sum.finish(pieceOf(i)) != chunk.sum) ok = false;
     });
     inParallel(count, threads, [&](size_t i) {
         const File::Chunk& chunk = file.chunks[first + i];
         if (!ok || chunk.settings.filter == Filter::None) return;
         undoFilter(pieceOf(i), chunk.settings);
-        check(i);
+        if (checksum(pieceOf(i)) != chunk.sum) ok = false;
     });
     if (!ok) return std::unexpected("plik jest uszkodzony (suma kontrolna się nie zgadza)");
     out.resize(begin - start + length);

@@ -81,12 +81,11 @@ void testFolders() {
 
 // Koniec pliku poznajemy po wielkościach z nagłówków, więc nie trzeba znacznika końca.
 void testEnding() {
-    for (const bool rans : {false, true}) {
+    {
         qoc::Bytes data(5000);
         for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<qoc::Byte>(i * i / 700);
         qoc::Settings s;
         s.chunk = 1024;
-        s.rans = rans;
         const qoc::Bytes packed = qoc::encode(data, s);
         expect(qoc::decode(packed) == data && qoc::isWhole(packed), "cały plik");
         for (size_t n = 0; n < packed.size(); ++n) {
@@ -126,7 +125,6 @@ void testLinked() {
                         s.level = level;
                         s.unit = unit;
                         s.forceUnit = true;
-                        s.rans = threads > 1;
                         if (filter >= 0) s.filter = static_cast<qoc::Filter>(filter);
                         const qoc::Bytes packed = qoc::encode(data, s);
                         expect(qoc::decode(packed, threads) == data, "chunki kopiujące z wcześniejszych");
@@ -141,13 +139,10 @@ void testLinked() {
     qoc::Bytes distant((17u << 20) + 500);
     for (auto& byte : distant) byte = static_cast<qoc::Byte>(rng());
     qoc::append(distant, qoc::Bytes(distant.begin(), distant.begin() + 300000));
-    for (const bool rans : {false, true}) {
+    {
         qoc::Settings s;
         s.level = qoc::Level::High;
-        s.rans = rans;
         const qoc::Bytes packed = qoc::encode(distant, s);
-        const qoc::File file = qoc::orFail(qoc::open(packed));
-        expect(std::ranges::any_of(file.chunks, [](const auto& c) { return c.settings.wide; }), "żaden chunk nie ma dalekiego zasięgu");
         expect(packed.size() < distant.size() - 200000, "dalekie powtórzenie się nie skróciło");
         expect(qoc::decode(packed) == distant, "dalekie powtórzenie");
     }
@@ -234,13 +229,12 @@ int main(int argc, char** argv) {
         s.forceUnit = r(2) == 1;
         if (r(2)) s.filter = static_cast<qoc::Filter>(r(6));
         s.chunk = chunks[r(4)];
-        s.rans = r(2) == 1;
         s.level = static_cast<qoc::Level>(r(4));
         s.threads = static_cast<unsigned>(1 + r(3));
         auto packed = qoc::encode(b, s);
         const auto back = qoc::decode(packed, 1 + rng() % 3);
-        const size_t limit = qoc::headerSize + b.size() + 16 * (b.size() / (s.chunk - 24) + 1);
-        if (!back || *back != b || packed.size() > limit) { std::println("BLAD: rozmiar {}, jednostka {}, rans {}", b.size(), unit, s.rans); std::exit(1); }
+        const size_t limit = qoc::headerSize + b.size() + qoc::chunkHeaderSize * (b.size() / (s.chunk - 24) + 1);
+        if (!back || *back != b || packed.size() > limit) { std::println("BLAD: rozmiar {}, jednostka {}", b.size(), unit); std::exit(1); }
         return packed;
     };
     for (size_t unit : {1, 2, 3, 4, 5, 7, 16, 255})

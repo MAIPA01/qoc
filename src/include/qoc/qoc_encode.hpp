@@ -6,7 +6,7 @@
 //   planGreedy       tryb fast i high: w każdym miejscu bierze najbardziej opłacalny blok
 //   planBest         tryb max i ultra: szuka najtańszego ciągu bloków
 //   BlockWriter      zapisuje wybrane bloki
-//   rans::pack       na końcu skraca bajty, jeśli o to poproszono
+//   huffman::pack    na końcu skraca bajty
 
 #pragma once
 #include <cmath>
@@ -43,14 +43,14 @@ struct Settings {
     bool forceUnit = false;        // true: każdy chunk używa dokładnie `unit`
     std::optional<Filter> filter;  // puste: każdy chunk sam wybiera filtr
     size_t chunk = 0;              // największa wielkość, 1 KB..64 MB, 0 = dobrana do trybu
-    bool rans = false;             // skracanie bajtów
     bool archive = false;          // dane to folder, patrz qoc_archive.hpp
     Level level = Level::Fast;
     unsigned threads = 0;          // 0 = tyle, ile ma procesor
 };
 
-// Ile bajtów zajmuje odległość w bloku COPY? Gdy chunk jest `wide`, zamiast 3 bajtów są 4.
-constexpr size_t distanceBytes(size_t distance) { return distance <= 1u << 8 ? 1 : distance <= 1u << 16 ? 2 : 3; }
+// Jakie pole kk będzie w bloku COPY z taką odległością? 1, 2, 3 to 1, 2 albo 4 bajty odległości.
+// Czwarty bajt to prawie zawsze 0, więc po skróceniu nic nie kosztuje. Dlatego kk to też mniej więcej koszt w bajtach.
+constexpr size_t distanceKind(size_t distance) { return distance <= 1u << 8 ? 1 : distance <= 1u << 16 ? 2 : 3; }
 
 // Ile jednostek potrzeba, żeby miały razem co najmniej tyle bajtów?
 constexpr size_t unitsFor(size_t bytes, size_t unit) { return (bytes + unit - 1) / unit; }
@@ -107,14 +107,15 @@ private:
 };
 
 // Pamięta, gdzie wcześniej dane zaczynały się tak samo.
-//   Tryb szybki: jedna tabela, w niej tylko ostatnie takie miejsce.
-//   Tryb mocny:  trzy tabele (według pierwszych 3, 4 i 8 bajtów), a `older_` prowadzi
-//                od każdego miejsca do coraz starszych.
+//   Tryb fast:       jedna tabela, w niej tylko ostatnie takie miejsce.
+//   Tryby high, max: trzy tabele (według pierwszych 3, 4 lub 5 i 8 bajtów), a `older_` prowadzi
+//                    od każdego miejsca do coraz starszych. W max tabele są większe.
 class History {
 public:
-    History(View in, size_t unit, bool strong)
-        : in_(in), unit_(unit), near_(in, unit, 3, strong ? 1 << 14 : 1 << 1, 0), far_(in, unit, strong ? 4 : unit == 1 ? 5 : 2 * unit, 1 << 16, 0),
-          distant_(in, unit, 8, strong ? 1 << 18 : 1 << 1, 0), older_(strong ? ring : 0) {}
+    History(View in, size_t unit, Level level)
+        : in_(in), unit_(unit), ring_(level == Level::Fast ? 0 : level == Level::High ? 1 << 16 : 1 << 18), near_(in, unit, 3, ring_ ? 1 << 14 : 1 << 1, 0),
+          far_(in, unit, level == Level::Fast && unit > 1 ? 2 * unit : level == Level::High ? 4 : 5, level == Level::Max ? 1 << 17 : 1 << 16, 0),
+          distant_(in, unit, 8, ring_ ? 1 << 18 : 1 << 1, 0), older_(ring_) {}
 
     // Woła visit(odległość) dla podobnych miejsc, dopóki visit zwraca true.
     void search(size_t pos, auto&& visit) {
@@ -136,8 +137,8 @@ public:
         std::uint32_t old = far_[pos];
         for (int i = 0; i < searchDepth; ++i) {
             if (!tryPlace(old)) return;
-            const std::uint32_t next = older_[old % ring];
-            if (next >= old || now - next > ring) break;  // starszych już nie ma
+            const std::uint32_t next = older_[old & (ring_ - 1)];
+            if (next >= old || now - next > ring_) break;  // starszych już nie ma
             old = next;
         }
         if (tryPlace(near_[pos])) tryPlace(distant_[pos]);
@@ -145,19 +146,19 @@ public:
 
 private:
     static constexpr int searchDepth = 16;
-    static constexpr size_t ring = 1 << 16;  // tyle ostatnich miejsc pamięta tryb mocny
 
     void add(size_t pos) {
         // Środek długiego powtórzenia tylko zaśmiecałby pamięć.
         const Byte* start = in_.data() + pos * unit_;
         if (pos > 0 && std::memcmp(start, start - unit_, 8) == 0) return;
         auto& last = far_[pos];
-        older_[pos % ring] = last;
+        older_[pos & (ring_ - 1)] = last;
         last = near_[pos] = distant_[pos] = static_cast<std::uint32_t>(pos);
     }
 
     View in_;
     size_t unit_;
+    size_t ring_;  // tyle ostatnich miejsc pamięta `older_`
     LastPlaces near_, far_, distant_;
     std::vector<std::uint32_t> older_;
     size_t added_ = 0;
@@ -176,11 +177,15 @@ public:
         std::uint32_t distance, bytes;  // jak daleko wstecz i ile bajtów się zgadza
     };
 
-    Tree(View in, size_t unit)
-        : in_(in), unit_(unit), recent_(in, unit, 3, 1 << 14, none), roots_(in, unit, 4, std::bit_ceil(std::clamp<size_t>(in.size() / unit, 1 << 10, 1 << 20)), none), children_(in.size() / unit, {none, none}) {}
+    // Pierwsze `past` jednostek to dane sprzed chunka: szukamy w nich, ale nie dla nich.
+    Tree(View in, size_t unit, size_t past)
+        : in_(in), unit_(unit), past_(past), recent_(in, unit, 3, 1 << 14, none), roots_(in, unit, 4, std::bit_ceil(std::clamp<size_t>(in.size() / unit, 1 << 10, 1 << 20)), none), children_(in.size() / unit, {none, none}) {
+        for (size_t first = 0; first < past; first += together) searchTogether(first);
+    }
 
     // Coraz dłuższe kopie dla `pos`. Kolejne wywołania muszą iść do przodu.
     std::span<const Match> search(size_t pos) {
+        pos += past_;
         // Środek długiej kopii pomijamy: to samo leży już w drzewie w miejscu, z którego kopiujemy.
         if (pos >= first_ + together) searchTogether(std::max(first_ + together, pos - std::min(pos, beforeCopyEnd)));
         const Walk& walk = walks_[pos - first_];
@@ -293,7 +298,7 @@ private:
     }
 
     View in_;
-    size_t unit_;
+    size_t unit_, past_;
     LastPlaces recent_, roots_;  // trzy i cztery takie same bajty
     std::vector<std::array<std::uint32_t, 2>> children_;
     std::array<Walk, together> walks_;
@@ -303,6 +308,7 @@ private:
 // Długie powtórzenie z daleka: bajty od `start` do `end` są takie same jak `distance` bajtów wcześniej.
 struct FarCopy {
     size_t start, end, distance;
+    bool waits = false;  // przy rozpakowaniu trzeba by długo czekać na inny wątek
 };
 
 // Szuka długich powtórzeń w całym łańcuchu chunków, bardzo szybko. Zapamiętuje średnio co czwarte miejsce, ale nie
@@ -311,13 +317,28 @@ struct FarCopy {
 // Bliskie powtórzenia pomijamy, bo znajdą je dokładniejsze History i Tree.
 // Każdy chunk ma osobną listę. Gdy jest gotowa, wołamy ready(k), a wtedy inny wątek może już pakować
 // ten chunk, choć szukanie dopiero idzie dalej. `ends` mówi, gdzie w `in` kończą się chunki.
+//
+// Rozpakowanie: wątki odtwarzają kilka chunków naraz, każdy trochę za poprzednim. Kopia z końca
+// wcześniejszego chunka na początek następnego zmusza do czekania, aż tamten będzie prawie gotowy. Zaznaczamy
+// więc kopie, na które trzeba by czekać dłużej niż ćwierć chunka, i wolimy zamiast nich starsze miejsce.
 inline void findFar(View in, std::span<const size_t> ends, std::span<std::vector<FarCopy>> found, auto&& ready) {
     constexpr size_t near = 1 << 16, shortest = 16;
     const size_t places = std::bit_ceil(std::clamp<size_t>(in.size() / 8, 1 << 10, 1 << 22));
     constexpr std::uint32_t none = ~std::uint32_t{0};
-    std::vector<std::uint32_t> last(places, none);
-    size_t chunk = 0;  // pierwszy chunk, którego lista nie jest gotowa
-    size_t done = 0;  // do tego miejsca mamy już kopię
+    // Dla każdego skrótu: ostatnie miejsce i ostatnie miejsce z wcześniejszego chunka.
+    struct Places { std::uint32_t last = none, earlier = none; };
+    std::vector<Places> table(places);
+    size_t chunk = 0;    // pierwszy chunk, którego lista nie jest gotowa
+    size_t current = 0;  // chunk, w którym leży `pos`
+    size_t done = 0;     // do tego miejsca mamy już kopię
+
+    auto startOf = [&](size_t k) { return k == 0 ? 0 : ends[k - 1]; };
+    // Czy kopia z `old` do `pos` w chunku zaczynającym się w `here` każe długo czekać?
+    auto waits = [&](size_t old, size_t pos, size_t here) {
+        if (old >= here) return false;
+        const size_t source = startOf(static_cast<size_t>(std::ranges::upper_bound(ends, old) - ends.begin()));
+        return 4 * (pos - old) < 3 * (here - source);
+    };
 
     // Najpierw wybieramy miejsca z kawałka danych i prosimy pamięć o ich pola w tabeli, a dopiero potem
     // z nich korzystamy. Dzięki temu prawie nie czekamy.
@@ -333,18 +354,25 @@ inline void findFar(View in, std::span<const size_t> ends, std::span<std::vector
             samples[count] = {static_cast<std::uint32_t>(pos), static_cast<std::uint32_t>(hash >> 38 & (places - 1))};
             count += hash >> 62 == 0;
         }
-        for (size_t i = 0; i < count; ++i) prefetch(&last[samples[i].slot]);
+        for (size_t i = 0; i < count; ++i) prefetch(&table[samples[i].slot]);
         for (size_t i = 0; i < count; ++i) {
             const size_t pos = samples[i].pos;
-            const std::uint32_t old = std::exchange(last[samples[i].slot], samples[i].pos);
-            if (pos < done || old == none || pos - old <= near) continue;
+            while (ends[current] <= pos) ++current;
+            const size_t here = startOf(current);
+            Places& known = table[samples[i].slot];
+            std::uint32_t old = std::exchange(known.last, samples[i].pos);
+            if (old != none && old < here) known.earlier = old;
+            if (pos < done || old == none) continue;
+            if (known.earlier != none && waits(old, pos, here) && !waits(known.earlier, pos, here)) old = known.earlier;
+            if (pos - old <= near) continue;
             const size_t before = commonBytesBefore(&in[old], &in[pos], std::min<size_t>(old, pos - done));
             const size_t after = commonBytes(&in[old], &in[pos], in.size() - pos);
             if (before + after < shortest) continue;
             done = pos + after;
             // Powtórzenie może wystawać poza chunk, wtedy trafia do kilku list.
             for (size_t k = chunk; k < ends.size(); ++k) {
-                if (ends[k] > pos - before) found[k].push_back({pos - before, done, pos - old});
+                const size_t from = std::max(startOf(k), pos - before);
+                if (ends[k] > from) found[k].push_back({from, done, pos - old, waits(from - (pos - old), from, startOf(k))});
                 if (ends[k] >= done) break;
             }
         }
@@ -357,7 +385,7 @@ struct Segment {
     View data;
     size_t before = 0;  // ile bajtów łańcucha leży przed nim
     std::span<const FarCopy> far;
-    bool wide = false;  // czy któraś odległość potrzebuje 4 bajtów?
+    size_t past = 0;  // ile z tych bajtów też przeszukać dokładnie
 
     // Ile jednostek od `pos` obejmuje dalekie powtórzenie? `pos` może tylko rosnąć. Odległość też w jednostkach.
     size_t farCount(size_t pos, size_t unit, size_t& distance) {
@@ -429,8 +457,8 @@ struct Packed {
 template <size_t Fixed>
 class BlockWriter {
 public:
-    // `splitGain`: jaką część bajtów z DATA musi oszczędzić podział na 16 ciągów, żeby z niego skorzystać.
-    BlockWriter(View in, size_t unit, bool rans, bool wide, double splitGain = 0) : in_(in), unit_(unit), rans_(rans), wide_(wide), splitGain_(splitGain) { to(Tags).reserve(in.size() / 2); }
+    // `splitGain`: jaką część chunka musi oszczędzić podział na 16 ciągów, żeby z niego skorzystać.
+    BlockWriter(View in, size_t unit, double splitGain = 0) : in_(in), unit_(unit), splitGain_(splitGain) { to(Tags).reserve(in.size() / 2); }
 
     size_t position() const { return pos_; }
     size_t lastDistance() const { return lastDistance_; }  // odległość z poprzedniego COPY
@@ -447,11 +475,11 @@ public:
             putCount(Copy2, block.count, 31);
             std::swap(lastDistance_, secondDistance_);
         } else if (block.tag == Copy) {
-            const size_t bytes = block.distance == lastDistance_ ? 0 : distanceBytes(block.distance);
+            const size_t kk = block.distance == lastDistance_ ? 0 : distanceKind(block.distance);
             const size_t d = block.distance - 1;
-            putCount(Copy | bytes << 5, block.count, 31);
-            for (size_t i = 0; i < bytes + (bytes == 3 && wide_); ++i) put(to(distancePart(bytes, i)), d >> (8 * i) & 255, 1);
-            if (bytes > 0) secondDistance_ = std::exchange(lastDistance_, block.distance);
+            putCount(Copy | kk << 5, block.count, 31);
+            for (size_t i = 0; i < distanceBytes[kk]; ++i) put(to(distancePart(kk, i)), d >> (8 * i) & 255, 1);
+            if (kk > 0) secondDistance_ = std::exchange(lastDistance_, block.distance);
         }
         if (block.tag == Diff) {
             putCount(Diff | (block.distance != 1) << 4, block.count, 15);
@@ -468,10 +496,8 @@ public:
     Packed finish() {
         writeData();
         putFresh(pos_ * unit(), in_.size() - pos_ * unit());  // reszta, gdy chunk nie dzieli się przez jednostkę
-        if (!rans_) return {std::move(parts_[0])};
         Packed packed;
-        for (size_t p = 0; p < Fresh; ++p)
-            if (p != Distance3 + 3 || wide_) rans::pack(parts_[p], packed.content);
+        for (size_t p = 0; p < Fresh; ++p) huffman::pack(parts_[p], packed.content);
 
         // Nowe jednostki: jeden ciąg czy 16? Policz bajty w kolejnych kawałkach i wybierz krótszy zapis.
         // Porcja z 16 ciągów obejmuje dłuższy kawałek danych, dlatego liczymy je co 8 zwykłych porcji.
@@ -483,24 +509,24 @@ public:
             ++all[fresh[i]];
             ++counts[kindOf(neighbours_[i])][fresh[i]];
             const bool last = i + 1 == fresh.size();
-            if (last || (i + 1) % rans::portionSize == 0) together += packedSize(std::exchange(all, {}));
-            if (last || (i + 1) % (8 * rans::portionSize) == 0)
+            if (last || (i + 1) % huffman::portionSize == 0) together += packedSize(std::exchange(all, {}));
+            if (last || (i + 1) % (8 * huffman::portionSize) == 0)
                 for (Counts& kind : counts) split += packedSize(std::exchange(kind, {}));
         }
-        packed.splitFresh = split < (1 - splitGain_) * together;
+        packed.splitFresh = split + splitGain_ * (static_cast<double>(packed.content.size()) + together) < together;
         if (!packed.splitFresh) {
-            rans::pack(fresh, packed.content);
+            huffman::pack(fresh, packed.content);
             return packed;
         }
         std::array<Bytes, freshKinds> kinds;
         for (size_t i = 0; i < fresh.size(); ++i) kinds[kindOf(neighbours_[i])].push_back(fresh[i]);
-        for (const Bytes& kind : kinds) rans::pack(kind, packed.content);
+        for (const Bytes& kind : kinds) huffman::pack(kind, packed.content);
         return packed;
     }
 
 private:
     size_t unit() const { return Fixed ? Fixed : unit_; }
-    Bytes& to(Part part) { return parts_[rans_ ? part : 0]; }  // bez rANS wszystko do jednego ciągu
+    Bytes& to(Part part) { return parts_[part]; }
 
     // Pierwszy bajt bloku z liczbą jednostek. `field` to największa liczba w polu: 31 albo 15.
     void putCount(size_t tag, size_t count, size_t field) {
@@ -510,9 +536,8 @@ private:
     }
     void putFresh(size_t start, size_t size) {
         append(to(Fresh), in_.subspan(start, size));
-        if (!rans_) return;
         const size_t missing = start < unit() ? std::min(size, unit() - start) : 0;  // pierwsza jednostka nie ma sąsiada
-        neighbours_.resize(neighbours_.size() + missing);
+        neighbours_.resize(neighbours_.size() + missing, 0);
         if (size > missing) append(neighbours_, in_.subspan(start + missing - unit(), size - missing));
     }
     void writeData() {
@@ -527,7 +552,6 @@ private:
 
     View in_;
     size_t unit_;
-    bool rans_, wide_;
     double splitGain_;
     std::array<Bytes, partCount> parts_;
     Bytes neighbours_;
@@ -542,7 +566,7 @@ void planGreedy(Segment segment, size_t anyUnit, size_t diffStep, bool strong, B
     const size_t unit = Fixed ? Fixed : anyUnit, before = segment.before / unit;
     const size_t total = in.size() / unit;  // pozycje i długości liczymy w jednostkach
     const Byte* data = in.data();
-    History history(in, unit, strong);
+    History history(in, unit, strong ? Level::High : Level::Fast);
 
     constexpr size_t goodEnough = 64;  // przy tylu bajtach kopii nie szukamy dłuższej
 
@@ -583,7 +607,7 @@ void planGreedy(Segment segment, size_t anyUnit, size_t diffStep, bool strong, B
         }
         size_t farDistance = 0;
         if (const size_t n = std::min(segment.farCount(pos, unit, farDistance), maxCount); n > 0) {
-            offer(Copy, n, 1 + distanceBytes(farDistance) + (n >= 32) + (farDistance > maxDistance), farDistance);
+            offer(Copy, n, 1 + distanceKind(farDistance) + (n >= 32), farDistance);
             if (n * unit >= goodEnough) return std::pair(best, bestSaved);
         }
         history.search(pos, [&](size_t distance) {
@@ -593,7 +617,7 @@ void planGreedy(Segment segment, size_t anyUnit, size_t diffStep, bool strong, B
             if (next >= total) return false;
             if (data[next * unit] != data[(next - distance) * unit]) return true;
             const size_t n = countEqual(pos, distance, maxCount);
-            offer(Copy, n, 1 + distanceBytes(distance) + (n >= 32), distance);
+            offer(Copy, n, 1 + distanceKind(distance) + (n >= 32), distance);
             return n < maxCount;  // czy szukać dalej
         });
         for (const size_t step : {size_t{1}, diffStep}) {
@@ -626,14 +650,14 @@ void planGreedy(Segment segment, size_t anyUnit, size_t diffStep, bool strong, B
 }
 
 // Ile bitów kosztuje zapisanie każdego bajtu w każdym ciągu? Liczymy w 1/16 bita.
-// Bez rANS zawsze 8 bitów, a z rANS zależy od tego, jak częsty jest dany bajt.
+// Zależy to od tego, jak częsty jest dany bajt.
 // Częstości poprawiamy na bieżąco: learn() dolicza to, co zapisano od poprzedniego razu.
 class Costs {
 public:
     std::array<std::array<std::uint32_t, 256>, Fresh + freshKinds> byte;
     std::array<std::uint32_t, 16> difference;  // jedna 4-bitowa różnica
 
-    explicit Costs(bool rans) : rans_(rans) {
+    Costs() {
         for (auto& part : byte) part.fill(8 * 16);
         difference.fill(4 * 16);
     }
@@ -641,10 +665,8 @@ public:
     // Od teraz uczymy się od innego BlockWriter. To, co już wiemy, zostaje.
     void startAgain() { seen_ = {}; }
 
-    // Zwraca true, gdy koszty się zmieniły.
     template <size_t Fixed>
-    bool learn(const BlockWriter<Fixed>& writer) {
-        if (!rans_) return false;
+    void learn(const BlockWriter<Fixed>& writer) {
         for (auto& counts : counts_) {
             // Dawne bajty liczą się coraz mniej, bo dane mogą się zmieniać.
             const float all = std::accumulate(counts.begin(), counts.end(), 0.0f);
@@ -660,7 +682,6 @@ public:
         std::array<float, 16> nibbles{};
         for (size_t b = 0; b < 256; ++b) nibbles[b & 15] += counts_[Differences][b], nibbles[b >> 4] += counts_[Differences][b];
         setPrices(nibbles, difference);
-        return true;
     }
 
 private:
@@ -673,7 +694,6 @@ private:
         for (size_t i = 0; i < N; ++i) prices[i] = static_cast<std::uint32_t>(16 * std::min(14.0f, all - std::log2(counts[i] + never)));
     }
 
-    bool rans_;
     std::array<std::array<float, 256>, Fresh + freshKinds> counts_{};
     std::array<size_t, partCount> seen_{};
 };
@@ -688,11 +708,11 @@ void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, boo
     const size_t unit = Fixed ? Fixed : anyUnit, before = segment.before / unit;
     const size_t total = in.size() / unit;
     const Byte* data = in.data();
-    // Tryb ultra szuka drzewem: znajduje prawie wszystko, ale trwa to długo. Trybowi max wystarczają tabele z trybu high.
+    // Tryb ultra szuka drzewem: znajduje prawie wszystko, ale trwa to długo. Trybowi max wystarczają tabele.
     std::optional<Tree> tree;
     std::optional<History> history;
-    if (thorough) tree.emplace(in, unit);
-    else history.emplace(in, unit, true);
+    if (thorough) tree.emplace(View(in.data() - segment.past, in.size() + segment.past), unit, segment.past / unit);
+    else history.emplace(in, unit, Level::Max);
 
     // Miejsce droższe od następnego tylko o tyle też pomijamy: najwyżej 2 bity i nie więcej niż koszt jednej jednostki.
     const std::uint32_t closeEnough = thorough ? 0 : std::min<std::uint32_t>(2 * 16, average);
@@ -781,12 +801,12 @@ void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, boo
             // Koszt odległości w COPY, bez pierwszego bajtu.
             auto distancePrice = [&](size_t distance, size_t bytes) {
                 std::uint32_t sum = 0;
-                for (size_t b = 0; b < bytes + (bytes == 3 && segment.wide); ++b) sum += costs.byte[distancePart(bytes, b)][(distance - 1) >> (8 * b) & 255];
+                for (size_t b = 0; b < distanceBytes[bytes]; ++b) sum += costs.byte[distancePart(bytes, b)][(distance - 1) >> (8 * b) & 255];
                 return sum;
             };
             size_t farDistance = 0;
             if (const size_t n = std::min(segment.farCount(pos, unit, farDistance), limit); n > longest) {
-                const size_t bytes = distanceBytes(farDistance);
+                const size_t bytes = distanceKind(farDistance);
                 arriveAll(1, n, bytes, here.price + distancePrice(farDistance, bytes), Copy, farDistance, farDistance);
             }
 
@@ -794,7 +814,7 @@ void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, boo
                 std::array<size_t, 4> reached;  // jak długą kopię mamy już przy odległości na 1, 2, 3 bajty
                 reached.fill(unitsFor(3, unit) - 1);
                 auto offer = [&](size_t distance, size_t n) {
-                    const size_t bytes = distanceBytes(distance);
+                    const size_t bytes = distanceKind(distance);
                     if (distance > maxDistance || n <= reached[bytes]) return;
                     arriveAll(reached[bytes] + 1, n, bytes, here.price + distancePrice(distance, bytes), Copy, distance, distance);
                     for (size_t k = bytes; k < 4; ++k) reached[k] = std::max(reached[k], n);
@@ -804,7 +824,7 @@ void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, boo
                 } else {
                     history->search(pos, [&](size_t distance) {
                         // Najpierw szybki test: czy zgadza się jednostka, o którą kopia ma być dłuższa?
-                        const size_t next = reached[distanceBytes(distance)];
+                        const size_t next = reached[distanceKind(distance)];
                         if (next >= limit) return false;
                         const Byte* now = data + (pos + next) * unit;
                         if (*now == *(now - distance * unit)) offer(distance, countEqual(distance));
@@ -826,7 +846,8 @@ void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, boo
             if (block.tag == Data) out.skip(block.count);
             else out.write(block);
         }
-        if (costs.learn(out)) fillTagCosts();
+        costs.learn(out);
+        fillTagCosts();
     }
 }
 
@@ -854,34 +875,22 @@ void packSegment(const Segment& segment, const Settings& s, const ChunkSettings&
 
     const bool route = s.level >= Level::Max;  // szukać najtańszej trasy?
     // 16 ciągów rozpakowuje się wolniej, więc szybsze tryby używają ich tylko przy wyraźnym zysku.
-    BlockWriter<Fixed> greedy(in, c.unit, s.rans, segment.wide, 0.05);
-    if (!route || s.rans) planGreedy(segment, c.unit, diffStep, s.level == Level::High, greedy);
+    BlockWriter<Fixed> greedy(in, c.unit, 0.02);
+    planGreedy(segment, c.unit, diffStep, s.level == Level::High, greedy);
     if (!route) return use(greedy);
 
-    // Koszty bajtów z rANS poznajemy z szybkiego pakowania tych samych danych.
-    Costs costs(s.rans);
+    // Koszty bajtów poznajemy z szybkiego pakowania tych samych danych.
+    Costs costs;
     costs.learn(greedy);
     costs.startAgain();
-    BlockWriter<Fixed> best(in, c.unit, s.rans, segment.wide);
+    BlockWriter<Fixed> best(in, c.unit);
     // DIFF jest drogi w liczeniu, więc pomijamy go, gdy szybkie pakowanie prawie go nie użyło.
-    const bool useDiff = !s.rans || greedy.parts()[Differences].size() * 200 > in.size();
+    const bool useDiff = greedy.parts()[Differences].size() * 200 > in.size();
     // Ile średnio kosztuje jednostka, w 1/16 bita?
-    size_t quick = in.size();
-    if (s.rans) quick = std::transform_reduce(greedy.parts().begin(), greedy.parts().end(), size_t{0}, std::plus{}, [](const Bytes& part) { return part.size(); });
+    const size_t quick = std::transform_reduce(greedy.parts().begin(), greedy.parts().end(), size_t{0}, std::plus{}, [](const Bytes& part) { return part.size(); });
     const auto average = static_cast<std::uint32_t>(16 * 8 * quick * c.unit / in.size());
     planBest(segment, c.unit, diffStep, costs, useDiff, s.level == Level::Ultra, average, best);
     use(best);
-}
-
-// Woła job.operator()<Fixed>(). Dla częstych jednostek kompilator robi osobny, szybszy kod.
-inline void withUnit(size_t unit, auto&& job) {
-    switch (unit) {
-    case 1: return job.template operator()<1>();
-    case 2: return job.template operator()<2>();
-    case 3: return job.template operator()<3>();
-    case 4: return job.template operator()<4>();
-    default: return job.template operator()<0>();
-    }
 }
 
 // Pakuje dane, które nie mają nic wspólnego z wcześniejszymi.
@@ -1098,7 +1107,9 @@ inline Bytes finishChunk(View in, View filtered, const ChunkSettings& c, bool li
     put(out, in.size(), 4);
     put(out, checksum(in), 4);
     put(out, c.unit, 1);
-    put(out, static_cast<size_t>(c.filter) | packed.splitFresh << 4 | linked << 5 | c.wide << 3 | c.phase << 6, 1);
+    put(out, static_cast<size_t>(c.filter), 1);
+    put(out, c.phase, 1);
+    put(out, linked | packed.splitFresh << 1, 1);
     put(out, c.step, 2);
     append(out, packed.content);
     return out;
@@ -1135,9 +1146,18 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
         if (linked && job == 0) return findFar(room, ends, far, [&](size_t k) { listed.set(k, 1); });
         const size_t i = job - linked;
         if (linked) listed.waitFor(i, 1);
-        ChunkSettings c = pieces[i].settings;
-        c.wide = std::ranges::any_of(far[i], [&](const FarCopy& copy) { return copy.distance > maxDistance * c.unit; });
-        const Segment segment{data[i], pieces[i].start - begin, far[i], c.wide};
+        const size_t start = pieces[i].start - begin;
+        // Tryby high i max nie używają kopii, przez które wątki czekałyby na siebie przy rozpakowaniu,
+        // chyba że bez nich plik wyraźnie by urósł. Tryb ultra bierze wszystko.
+        if (s.level < Level::Ultra) {
+            size_t waiting = 0;
+            for (const FarCopy& copy : far[i]) if (copy.waits) waiting += std::min(copy.end, ends[i]) - copy.start;
+            if (waiting < pieces[i].size / 20) std::erase_if(far[i], &FarCopy::waits);
+        }
+        const ChunkSettings& c = pieces[i].settings;
+        // Tryb ultra szuka też dokładnie w ostatnich 2 MB przed chunkiem, bo inaczej początek chunka nie znałby krótkich powtórzeń.
+        const size_t past = s.level == Level::Ultra && start % c.unit == 0 ? std::min<size_t>(start, 2 << 20) / c.unit * c.unit : 0;
+        const Segment segment{data[i], start, far[i], past};
         withUnit(c.unit, [&]<size_t Fixed>() {
             packSegment<Fixed>(segment, s, c, [&](auto& writer) {
                 chunks[i] = finishChunk(in.subspan(pieces[i].start, pieces[i].size), data[i], c, i > 0, writer.finish());
@@ -1152,7 +1172,7 @@ inline Bytes encode(View in, Settings s) {
     const std::vector<Piece> pieces = splitIntoChunks(in, s);
 
     Bytes out(magic.begin(), magic.end());
-    put(out, s.rans | s.archive << 1, 1);
+    put(out, s.archive ? Folder : Plain, 1);
     put(out, in.size(), 8);
     for (size_t i = 0; i < pieces.size();) {
         size_t n = 1, size = pieces[i].size;

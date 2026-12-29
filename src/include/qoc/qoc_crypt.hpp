@@ -3,7 +3,7 @@
 // Zaszyfrowany plik to opakowanie na zwykły, gotowy plik .qoc. Bez hasła nie widać nic poza jego
 // wielkością: ani treści, ani nazw plików, ani ustawień.
 //
-//   nagłówek (36 bajtów): "qoc", flagi = 4, wielkość pliku w środku u64, sól 16 bajtów,
+//   nagłówek (36 bajtów): "qoc", rodzaj = 2, wielkość pliku w środku u64, sól 16 bajtów,
 //                         pamięć w KiB u32, przebiegi u32
 //   części:               po 1 MB zaszyfrowanego pliku (ostatnia może być krótsza) i pieczęć, 16 bajtów
 //
@@ -103,7 +103,7 @@ inline Bytes encrypt(View file, const Secret& password, unsigned threads = 0, Ke
     std::array<Byte, saltSize> salt;
     fillRandom(salt);
     Bytes out(magic.begin(), magic.end());
-    put(out, encryptedFlag, 1);
+    put(out, Encrypted, 1);
     put(out, file.size(), 8);
     append(out, salt);
     put(out, cost.memory, 4);
