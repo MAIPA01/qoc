@@ -429,7 +429,8 @@ struct Packed {
 template <size_t Fixed>
 class BlockWriter {
 public:
-    BlockWriter(View in, size_t unit, bool rans) : in_(in), unit_(unit), rans_(rans) { to(Tags).reserve(in.size() / 2); }
+    // `splitGain`: jaką część bajtów z DATA musi oszczędzić podział na 16 ciągów, żeby z niego skorzystać.
+    BlockWriter(View in, size_t unit, bool rans, double splitGain = 0) : in_(in), unit_(unit), rans_(rans), splitGain_(splitGain) { to(Tags).reserve(in.size() / 2); }
 
     size_t position() const { return pos_; }
     size_t lastDistance() const { return lastDistance_; }  // odległość z poprzedniego COPY
@@ -485,7 +486,7 @@ public:
             if (last || (i + 1) % (8 * rans::portionSize) == 0)
                 for (Counts& kind : counts) split += packedSize(std::exchange(kind, {}));
         }
-        packed.splitFresh = split < together;
+        packed.splitFresh = split < (1 - splitGain_) * together;
         if (!packed.splitFresh) {
             rans::pack(fresh, packed.content);
             return packed;
@@ -526,6 +527,7 @@ private:
     View in_;
     size_t unit_;
     bool rans_;
+    double splitGain_;
     std::array<Bytes, partCount> parts_;
     Bytes neighbours_;
     size_t pos_ = 0, dataStart_ = 0, lastDistance_ = 1, secondDistance_ = 1;
@@ -833,7 +835,8 @@ void packSegment(const Segment& segment, const Settings& s, const ChunkSettings&
     const size_t diffStep = usedStep ? 1 : c.step;  // te filtry już użyły kroku
 
     const bool route = s.level >= Level::Max;  // szukać najtańszej trasy?
-    BlockWriter<Fixed> greedy(in, c.unit, s.rans);
+    // 16 ciągów rozpakowuje się wolniej, więc szybsze tryby używają ich tylko przy wyraźnym zysku.
+    BlockWriter<Fixed> greedy(in, c.unit, s.rans, 0.05);
     if (!route || s.rans) planGreedy(segment, c.unit, diffStep, s.level == Level::High, greedy);
     if (!route) return use(greedy);
 

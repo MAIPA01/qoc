@@ -104,21 +104,38 @@ inline size_t x86Opcode(const Byte* code) {
     return 0;
 }
 inline void x86Filter(std::span<Byte> data, bool forward) {
-    for (size_t i = 0; i + 7 <= data.size();) {
-        const size_t before = x86Opcode(&data[i]);
-        if (before == 0) {
-            ++i;
-            continue;
+    // Najpierw zaznaczamy w 64 kolejnych miejscach, gdzie może być taki rozkaz. Tę prostą pętlę kompilator
+    // zamienia na działania na wielu bajtach naraz. Potem patrzymy już tylko na zaznaczone miejsca.
+    constexpr size_t block = 64;
+    std::array<Byte, block> marks;
+    const size_t end = data.size() < 7 ? 0 : data.size() - 6;  // rozkaz i liczba muszą się zmieścić
+    size_t next = 0;  // miejsca przed tym już obsłużone
+    for (size_t start = 0; start < end; start += block) {
+        const size_t count = std::min(block, end - start);
+        const Byte* code = &data[start];
+        for (size_t k = 0; k < count; ++k) {
+            const Byte a = code[k], b = code[k + 1], d = code[k + 2];
+            marks[k] = ((a & 0xFE) == 0xE8) | ((a == 0x0F) & ((b & 0xF0) == 0x80)) | (((a & 0xF8) == 0x48) & ((d & 0xC7) == 0x05));
         }
-        i += before;
-        const auto jump = load<std::uint32_t>(&data[i]);
-        if (jump >> 24 == 0x00 || jump >> 24 == 0xFF) {
-            const auto position = static_cast<std::uint32_t>(i);
-            auto changed = (forward ? jump + position : jump - position) & 0x01FFFFFF;
-            if (changed >> 24) changed |= 0xFF000000;
-            for (int b = 0; b < 4; ++b) data[i + b] = static_cast<Byte>(changed >> (8 * b));
+        for (size_t k = 0; k < count; ++k) {
+            if (k % 8 == 0 && k + 8 <= count && load<std::uint64_t>(&marks[k]) == 0) {
+                k += 7;
+                continue;
+            }
+            size_t i = start + k;
+            if (!marks[k] || i < next) continue;
+            const size_t before = x86Opcode(&data[i]);
+            if (before == 0) continue;
+            i += before;
+            const auto jump = load<std::uint32_t>(&data[i]);
+            if (jump >> 24 == 0x00 || jump >> 24 == 0xFF) {
+                const auto position = static_cast<std::uint32_t>(i);
+                auto changed = (forward ? jump + position : jump - position) & 0x01FFFFFF;
+                if (changed >> 24) changed |= 0xFF000000;
+                for (int b = 0; b < 4; ++b) data[i + b] = static_cast<Byte>(changed >> (8 * b));
+            }
+            next = i + 4;  // zawsze, żeby w obie strony trafiać w te same miejsca
         }
-        i += 4;  // zawsze, żeby w obie strony trafiać w te same miejsca
     }
 }
 
@@ -141,12 +158,11 @@ inline void stepFilter(std::span<Byte> data, size_t distance, bool forward) {
 // odległość w bajtach do poprzedniej liczby z tego samego ciągu, bo ciągi mogą się przeplatać.
 // Pomaga na przykład w dźwięku: 2 dla mono, 4 dla stereo.
 inline void predict16Filter(std::span<Byte> data, size_t step, size_t phase, bool forward) {
-    auto read = [&](size_t i) { return static_cast<unsigned>(data[i] | data[i + 1] << 8); };
+    auto read = [&](size_t i) { return static_cast<unsigned>(load<std::uint16_t>(&data[i])); };
     auto change = [&](size_t i) {
         const unsigned guess = i >= phase + 2 * step ? 2 * read(i - step) - read(i - 2 * step) : i >= phase + step ? read(i - step) : 0;
         const unsigned sample = forward ? read(i) - guess : read(i) + guess;
-        data[i] = static_cast<Byte>(sample);
-        data[i + 1] = static_cast<Byte>(sample >> 8);
+        store(&data[i], static_cast<std::uint16_t>(sample));
     };
     if (data.size() < phase + 2) return;
     const size_t samples = (data.size() - phase) / 2;
@@ -192,6 +208,138 @@ private:
     std::vector<std::atomic<size_t>> done_;
 };
 
+// Kopiuje `bytes` bajtów, które leżą `back` bajtów przed `target`. Kopia może nachodzić na siebie.
+// `room`: ile bajtów od `target` wolno nadpisać. Gdy jest miejsce, kopiujemy zawsze po 16 bajtów,
+// bo to szybsze niż pilnowanie dokładnej długości; nadmiar zaraz i tak nadpiszą następne bloki.
+inline void copyBack(Byte* target, size_t back, size_t bytes, size_t room) {
+    const Byte* source = target - back;
+    if (back >= 16 && bytes + 16 <= room) {
+        for (size_t i = 0; i < bytes; i += 16) std::memcpy(target + i, source + i, 16);
+    } else if (back >= bytes) {
+        std::memcpy(target, source, bytes);
+    } else if (back == 1) {
+        std::memset(target, *source, bytes);
+    } else {
+        for (size_t i = 0; i < bytes; ++i) target[i] = source[i];
+    }
+}
+
+// To samo co pętla w DIFF, ale po 16 bajtów naraz. Pisze do 15 bajtów za dużo.
+inline void addDifferences(Byte* target, const Byte* source, const Byte* packed, size_t bytes) {
+    for (size_t i = 0; i < bytes; i += 16) {
+        std::array<Byte, 8> pairs;
+        std::array<Byte, 16> low;
+        std::memcpy(pairs.data(), packed + i / 2, 8);
+        std::memcpy(low.data(), source + i, 16);
+        for (size_t k = 0; k < 8; ++k) low[2 * k] += (pairs[k] & 15) - 8, low[2 * k + 1] += (pairs[k] >> 4) - 8;
+        std::memcpy(target + i, low.data(), 16);
+    }
+}
+
+// Odtwarza bloki jednego chunka. Z rANS każda część bloków ma swój strumień, a bez niego wszystkie
+// czytają po kolei z tego samego.
+template <bool Rans>
+bool decodeBlocks(std::span<Reader> streams, std::span<Byte> out, const ChunkSettings& c, size_t before, auto&& needEarlier, auto&& ready) {
+    // Kopie w zmiennych lokalnych, żeby kompilator mógł je trzymać w rejestrach.
+    Reader tags = streams[0], afterDataTags, extra, differences, near, middle0, middle1, far0, far1, far2;
+    std::array<Reader, freshKinds> fresh;
+    if constexpr (Rans) {
+        afterDataTags = streams[TagsAfterData], extra = streams[Extra], differences = streams[Differences], near = streams[Distance1];
+        middle0 = streams[Distance2], middle1 = streams[Distance2 + 1];
+        far0 = streams[Distance3], far1 = streams[Distance3 + 1], far2 = streams[Distance3 + 2];
+        std::ranges::copy(streams.subspan(Fresh), fresh.begin());
+    }
+    auto from = [&](Reader& stream) -> Reader& {
+        if constexpr (Rans) return stream;
+        else return tags;
+    };
+
+    const size_t unit = c.unit;
+    const size_t end = out.size() - out.size() % unit;
+    size_t lastDistance = 1, secondDistance = 1;  // ostatnia i przedostatnia odległość z COPY
+    bool afterData = false;
+
+    auto takeFresh = [&](size_t to, size_t bytes) {
+        Byte* target = out.data() + to;
+        if (!c.splitFresh) {
+            Reader& stream = from(fresh[0]);
+            const bool roomy = bytes <= 64 && stream.left() >= 64 && out.size() - to >= 64;
+            const View taken = stream.take(bytes);
+            if (roomy) std::memcpy(target, taken.data(), 64);  // stała długość jest szybsza, nadmiar nadpiszą następne bloki
+            else std::ranges::copy(taken, target);
+        } else if (unit == 1) {
+            size_t previous = to > 0 ? target[-1] : 0;
+            for (size_t i = 0; i < bytes; ++i) target[i] = static_cast<Byte>(previous = fresh[previous >> 4].byte());
+        } else {
+            for (size_t i = 0; i < bytes; ++i) target[i] = static_cast<Byte>(fresh[kindOf(to + i >= unit ? *(target + i - unit) : 0)].byte());
+        }
+    };
+
+    size_t announced = 0;
+    for (size_t to = 0; to < end;) {
+        const size_t first = afterData ? from(afterDataTags).byte() : tags.byte();
+        afterData = first < 64;
+        if (afterData) {  // DATA
+            const size_t bytes = (first + 1) * unit;
+            if (bytes > end - to) return false;
+            takeFresh(to, bytes);
+            to += bytes;
+            continue;
+        }
+
+        const Tag tag = first >= 128 ? Copy : Tag(first & 0b111'00000);
+        const size_t field = tag == Diff ? 15 : 31;
+        size_t count = (first & field) + 1;  // ile jednostek
+        if (count > field) count += from(extra).byte();
+
+        size_t distance = 1;  // skąd kopiować: ile jednostek wstecz
+        if (tag == Copy) {
+            const size_t distanceSize = first >> 5 & 3;
+            if (distanceSize > 0) {
+                secondDistance = lastDistance;
+                if (distanceSize == 1) lastDistance = 1 + from(near).byte();
+                if (distanceSize == 2) lastDistance = 1 + from(middle0).byte(), lastDistance += from(middle1).byte() << 8;
+                if (distanceSize == 3) lastDistance = 1 + from(far0).byte(), lastDistance += from(far1).byte() << 8, lastDistance += from(far2).byte() << 16;
+            }
+            distance = lastDistance;
+        } else if (tag == Copy2) {
+            std::swap(lastDistance, secondDistance);
+            distance = lastDistance;
+        } else if (first & 16) {
+            distance = c.step;
+        }
+
+        const size_t bytes = count * unit, back = distance * unit;
+        if (bytes > end - to) return false;
+        if (back > to) {
+            if (back > before + to) return false;
+            needEarlier(back - to, back > to + bytes ? back - to - bytes : 0);
+        }
+        Byte* target = &out[to];
+        if (tag == Diff) {
+            Reader& stream = from(differences);
+            const bool roomy = back >= 16 && back <= to && stream.left() >= bytes / 2 + 8 && end - to >= bytes + 16;
+            const View packed = stream.take((bytes + 1) / 2);
+            if (packed.empty()) return false;
+            if (roomy) addDifferences(target, target - back, packed.data(), bytes);
+            else for (size_t i = 0; i < bytes; ++i) target[i] = static_cast<Byte>((target - back)[i] + (packed[i / 2] >> (i % 2 * 4) & 15) - 8);
+        } else {
+            // Do wcześniejszego chunka sięgamy dokładnie, bo dalej może jeszcze pisać inny wątek.
+            copyBack(target, back, bytes, back > to ? bytes : end - to);
+        }
+        to += bytes;
+        if (to - announced >= 1 << 14) ready(announced = to);  // nie za często, bo to kosztuje
+    }
+    takeFresh(end, out.size() - end);
+
+    // Wszystko musi być przeczytane do końca.
+    const auto finished = [](const Reader& r) { return r.finished(); };
+    if constexpr (!Rans) return tags.finished();
+    for (const Reader& r : {tags, afterDataTags, extra, differences, near, middle0, middle1, far0, far1, far2})
+        if (!r.finished()) return false;
+    return std::ranges::all_of(fresh, finished);
+}
+
 // Odtwarza dane jednego chunka, jeszcze bez cofania filtra. Zwraca false, gdy zawartość nie ma sensu.
 //   before             ile bajtów łańcucha leży w pamięci tuż przed `out`
 //   needEarlier(a, b)  czeka na bajty łańcucha, które leżą od a do b bajtów przed `out`
@@ -201,83 +349,17 @@ inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bo
         std::ranges::copy(in, out.begin());
         return true;
     }
+    Reader packed(in);
+    if (!useRans) return decodeBlocks<false>(std::span(&packed, 1), out, c, before, needEarlier, ready);
 
-    const size_t streams = useRans ? Fresh + (c.splitFresh ? freshKinds : 1) : 1;
-    std::array<Bytes, Fresh + freshKinds> parts;
-    std::array<Reader, Fresh + freshKinds> readers{Reader(in)};
-    if (useRans) {
-        Reader packed(in);
-        for (size_t i = 0; i < streams; ++i) {
-            if (!rans::unpack(packed, parts[i], 2 * out.size())) return false;
-            readers[i] = Reader(parts[i]);
-        }
-        if (!packed.finished()) return false;
+    // Wątek używa tej samej pamięci w kolejnych chunkach. Przydzielanie jej od nowa kosztuje dużo czasu.
+    thread_local std::array<Bytes, Fresh + freshKinds> parts;
+    std::array<Reader, Fresh + freshKinds> readers;
+    for (size_t i = 0; i < Fresh + (c.splitFresh ? freshKinds : 1); ++i) {
+        if (!rans::unpack(packed, parts[i], 2 * out.size())) return false;
+        readers[i] = Reader(parts[i]);
     }
-    auto from = [&](Part part) -> Reader& { return readers[useRans ? part : 0]; };
-    Reader &extra = from(Extra), &differences = from(Differences);
-
-    const size_t unit = c.unit;
-    const size_t end = out.size() - out.size() % unit;
-    size_t lastDistance = 1, secondDistance = 1;  // ostatnia i przedostatnia odległość z COPY
-    bool afterData = false;
-
-    auto takeFresh = [&](size_t to, size_t bytes) {
-        if (!c.splitFresh) {
-            std::ranges::copy(from(Fresh).take(bytes), out.begin() + static_cast<std::ptrdiff_t>(to));
-        } else {
-            for (size_t i = to; i < to + bytes; ++i) out[i] = readers[Fresh + kindOf(i >= unit ? out[i - unit] : 0)].byte();
-        }
-    };
-
-    size_t announced = 0;
-    for (size_t to = 0; to < end;) {
-        const size_t first = from(afterData ? TagsAfterData : Tags).byte();
-        const Tag tag = first >= 128 ? Copy : first < 64 ? Data : Tag(first & 0b111'00000);
-
-        size_t count = (first & 63) + 1;  // ile jednostek
-        if (tag != Data) {
-            const size_t field = tag == Diff ? 15 : 31;
-            count = (first & field) + 1;
-            if (count > field) count += extra.byte();
-        }
-        size_t distance = 1;  // skąd kopiować: ile jednostek wstecz
-        if (tag == Diff && (first & 16)) distance = c.step;
-        if (tag == Copy) {
-            const size_t distanceSize = first >> 5 & 3;
-            if (distanceSize > 0) secondDistance = std::exchange(lastDistance, 1);
-            for (size_t i = 0; i < distanceSize; ++i) lastDistance += from(distancePart(distanceSize, i)).byte() << (8 * i);
-            distance = lastDistance;
-        }
-        if (tag == Copy2) {
-            std::swap(lastDistance, secondDistance);
-            distance = lastDistance;
-        }
-
-        const size_t bytes = count * unit, back = distance * unit;
-        if (bytes > end - to) return false;
-        if (tag != Data && back > to) {
-            if (back > before + to) return false;
-            needEarlier(back - to, back > to + bytes ? back - to - bytes : 0);
-        }
-        Byte* target = &out[to];
-
-        if (tag == Data) {
-            takeFresh(to, bytes);
-        } else if (tag == Diff) {
-            const View packed = differences.take((bytes + 1) / 2);
-            if (packed.empty()) return false;
-            for (size_t i = 0; i < bytes; ++i) target[i] = static_cast<Byte>((target - back)[i] + (packed[i / 2] >> (i % 2 * 4) & 15) - 8);
-        } else if (back >= bytes) {
-            std::copy_n(target - back, bytes, target);
-        } else {
-            for (size_t i = 0; i < bytes; ++i) target[i] = (target - back)[i];
-        }
-        afterData = tag == Data;
-        to += bytes;
-        if (to - announced >= 1 << 14) ready(announced = to);  // nie za często, bo to kosztuje
-    }
-    takeFresh(end, out.size() - end);
-    return std::ranges::all_of(readers | std::views::take(streams), [](const Reader& r) { return r.finished(); });
+    return packed.finished() && decodeBlocks<true>(readers, out, c, before, needEarlier, ready);
 }
 
 inline void undoFilter(std::span<Byte> data, const ChunkSettings& c) {

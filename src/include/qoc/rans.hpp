@@ -156,17 +156,16 @@ inline bool unpackPortion(Reader& in, std::span<Byte> out) {
     const View present = body.take(32);
     if (body.failed) return false;
 
-    // Dla każdego z 4096 miejsc: czyje jest i co dodać, żeby cofnąć krok.
-    struct Place { std::uint16_t freq, offset; Byte byte; };
-    std::array<Place, places> table;
+    // Dla każdego z 4096 miejsc: czyje jest i co dodać, żeby cofnąć krok. Wszystko w jednej liczbie,
+    // żeby wystarczył jeden odczyt z pamięci: bajt (8 bitów), offset (12 bitów), freq (12 bitów).
+    std::array<std::uint32_t, places> table;
     size_t filled = 0;
     for (size_t b = 0; b < 256; ++b) {
         if ((present[b / 8] >> (b % 8) & 1) == 0) continue;
         size_t freq = body.byte();
         if (freq >= 128) freq = freq - 128 + body.byte() * 128;
         if (freq == 0 || freq > places - filled) return false;
-        for (size_t i = 0; i < freq; ++i)
-            table[filled++] = {static_cast<std::uint16_t>(freq), static_cast<std::uint16_t>(i), static_cast<Byte>(b)};
+        for (size_t i = 0; i < freq; ++i) table[filled++] = static_cast<std::uint32_t>(freq << 20 | i << 8 | b);
     }
     if (filled != places) return false;
 
@@ -177,19 +176,30 @@ inline bool unpackPortion(Reader& in, std::span<Byte> out) {
     const Byte* next = setAside.data();
     const Byte* const end = next + setAside.size();
 
-    auto readByte = [&](std::uint32_t& now) {
-        const Place place = table[now % places];
-        now = place.freq * (now / places) + place.offset;
+    // Cofa jeden krok. Dokłada 16 bitów bez `if`, bo procesor nie umiałby zgadnąć, kiedy są potrzebne.
+    auto step = [&](std::uint32_t& now) {
+        const std::uint32_t place = table[now % places];
+        now = (place >> 20) * (now / places) + (place >> 8 & 0xFFF);
+        return static_cast<Byte>(place);
+    };
+    size_t i = 0;
+    for (; i + 4 <= out.size() && end - next >= 8; i += 4) {
+        for (size_t j = 0; j < 4; ++j) out[i + j] = step(x[j]);
+        for (size_t j = 0; j < 4; ++j) {
+            const std::uint32_t more = x[j] << 16 | load<std::uint16_t>(next);
+            const bool low = x[j] < lowest;
+            x[j] = low ? more : x[j];
+            next += 2 * low;
+        }
+    }
+    for (; i < out.size(); ++i) {  // końcówka, ze sprawdzaniem, czy są jeszcze bajty
+        std::uint32_t& now = x[i % 4];
+        out[i] = step(now);
         if (now < lowest && end - next >= 2) {
             now = now << 16 | load<std::uint16_t>(next);
             next += 2;
         }
-        return place.byte;
-    };
-    size_t i = 0;
-    for (; i + 4 <= out.size(); i += 4)
-        for (size_t j = 0; j < 4; ++j) out[i + j] = readByte(x[j]);
-    for (; i < out.size(); ++i) out[i] = readByte(x[i % 4]);
+    }
 
     // Po odczytaniu wszystkiego każde x musi wrócić do wartości, od której zaczęło pakowanie.
     return next == end && std::ranges::all_of(x, [](std::uint32_t value) { return value == lowest; });

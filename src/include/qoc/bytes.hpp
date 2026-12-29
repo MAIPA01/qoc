@@ -37,6 +37,11 @@ T load(const Byte* p) {
     if constexpr (std::endian::native == std::endian::big) value = std::byteswap(value);
     return value;
 }
+template <typename T>
+void store(Byte* p, T value) {
+    if constexpr (std::endian::native == std::endian::big) value = std::byteswap(value);
+    std::memcpy(p, &value, sizeof value);
+}
 
 // Podpowiedź dla procesora: te dane zaraz się przydadzą. Nie zmienia wyniku, tylko czas.
 inline void prefetch([[maybe_unused]] const void* p) {
@@ -76,11 +81,11 @@ inline std::uint32_t checksum(View data) {
 class Reader {
 public:
     Reader() = default;
-    explicit Reader(View data) : data_(data) {}
+    explicit Reader(View data) : at_(data.data()), end_(data.data() + data.size()) {}
 
     bool failed = false;
 
-    size_t left() const { return data_.size() - pos_; }
+    size_t left() const { return static_cast<size_t>(end_ - at_); }
     bool finished() const { return !failed && left() == 0; }
 
     View take(size_t n) {
@@ -88,15 +93,15 @@ public:
             failed = true;
             return {};
         }
-        pos_ += n;
-        return data_.subspan(pos_ - n, n);
+        at_ += n;
+        return {at_ - n, n};
     }
     size_t byte() {
-        if (pos_ == data_.size()) {
+        if (at_ == end_) {
             failed = true;
             return 0;
         }
-        return data_[pos_++];
+        return *at_++;
     }
     std::uint64_t number(int bytes) {
         std::uint64_t value = 0;
@@ -105,8 +110,8 @@ public:
     }
 
 private:
-    View data_;
-    size_t pos_ = 0;
+    const Byte* at_ = nullptr;
+    const Byte* end_ = nullptr;
 };
 
 }  // namespace qoc

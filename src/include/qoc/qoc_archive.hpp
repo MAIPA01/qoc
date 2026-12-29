@@ -11,10 +11,14 @@
 // Chunki są niezależne, więc jeden plik można wyjąć bez rozpakowania całości.
 
 #pragma once
+#include <atomic>
 #include <chrono>
+#include <exception>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -200,18 +204,31 @@ inline size_t extract(const File& file, const fs::path& target, const std::vecto
     const std::uint64_t begin = entries.front().start, end = entries.back().start + entries.back().size;
     const Bytes data = orFail(decodeRange(file, begin, end - begin, threads));
 
-    size_t files = 0;
+    // Najpierw wszystkie foldery, potem pliki na wielu wątkach, bo system długo zakłada każdy nowy plik.
+    std::set<fs::path> folders;
     for (const Entry& entry : entries) {
         const fs::path path = target / toPath(entry.path);
-        if (entry.isFolder()) {
-            fs::create_directories(path);
-            continue;
-        }
-        fs::create_directories(path.parent_path());
-        writeFile(path, View(data).subspan(entry.start - begin, entry.size));
-        writeTime(path, entry.time);
-        ++files;
+        folders.insert(entry.isFolder() ? path : path.parent_path());
     }
+    for (const fs::path& folder : folders) fs::create_directories(folder);
+
+    std::atomic<size_t> files = 0;
+    std::mutex lock;
+    std::exception_ptr error;  // wyjątek nie może wyjść z wątku, więc przenosimy go tutaj
+    inParallel(entries.size(), threads, [&](size_t i) {
+        const Entry& entry = entries[i];
+        if (entry.isFolder()) return;
+        try {
+            const fs::path path = target / toPath(entry.path);
+            writeFile(path, View(data).subspan(entry.start - begin, entry.size));
+            writeTime(path, entry.time);
+            ++files;
+        } catch (...) {
+            const std::lock_guard guard(lock);
+            if (!error) error = std::current_exception();
+        }
+    });
+    if (error) std::rethrow_exception(error);
     return files;
 }
 
