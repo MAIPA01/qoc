@@ -27,6 +27,8 @@ using Byte = std::uint8_t;
 // Where zeros are needed, ask for them: resize(n, 0).
 template <typename T>
 struct NoZeros : std::allocator<T> {
+    NoZeros() = default;
+    template <typename U> NoZeros(const NoZeros<U>&) noexcept {}
     template <typename U> struct rebind { using other = NoZeros<U>; };
     template <typename U> void construct(U* place) { ::new (static_cast<void*>(place)) U; }
     template <typename U, typename... Values> void construct(U* place, Values&&... values) { ::new (static_cast<void*>(place)) U(std::forward<Values>(values)...); }

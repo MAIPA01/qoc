@@ -21,7 +21,7 @@ bool refuses(auto&& work) {
 void testFolders() {
     const fs::path base = fs::temp_directory_path() / "qoc_test_folder";
     fs::remove_all(base);
-    const fs::path in = base / "źródło";  // Polish letters on purpose: names do not have to be ASCII
+    const fs::path source = qoc::toPath("źródło"), in = base / source;  // Polish letters on purpose: names do not have to be ASCII
     fs::create_directories(in / "empty folder");
     fs::create_directories(in / "a" / "b");
     const auto text = [](std::string s) { return qoc::Bytes(s.begin(), s.end()); };
@@ -29,6 +29,8 @@ void testFolders() {
         {"a.txt", text("the quick brown fox")}, {"a/b/zażółć.txt", qoc::Bytes(300000, 7)}, {"a/empty.bin", {}}, {"ab.txt", text("ab")}, {"a/b.txt", qoc::Bytes(5000, 'x')}};
     for (const auto& [name, content] : files) qoc::writeFile(in / qoc::toPath(name), content);
     qoc::writeTime(in / "a.txt", 1000000000);
+    qoc::makeProgram(in / "ab.txt");
+    const bool marks = qoc::isProgram(in / "ab.txt");  // not on Windows
 
     size_t skipped = 0;
     qoc::Settings s;
@@ -38,23 +40,25 @@ void testFolders() {
     const qoc::File file = qoc::orFail(qoc::open(packed));
 
     expect(qoc::extract(file, base / "all", {}) == files.size(), "number of files");
-    for (const auto& [name, content] : files) expect(qoc::readFile(base / "all" / "źródło" / qoc::toPath(name)) == content, "content of a file");
-    expect(fs::is_directory(base / "all" / "źródło" / "empty folder"), "empty folder");
-    expect(qoc::readTime(base / "all" / "źródło" / "a.txt") == 1000000000, "date of a file");
+    for (const auto& [name, content] : files) expect(qoc::readFile(base / "all" / source / qoc::toPath(name)) == content, "content of a file");
+    expect(fs::is_directory(base / "all" / source / "empty folder"), "empty folder");
+    expect(qoc::readTime(base / "all" / source / "a.txt") == 1000000000, "date of a file");
+    expect(qoc::isProgram(base / "all" / source / "ab.txt") == marks && !qoc::isProgram(base / "all" / source / "a.txt"), "programs marked");
     expect(refuses([&] { qoc::extract(file, base / "all", {}); }), "overwriting files");
 
     expect(qoc::extract(file, base / "one", {"źródło/a/b.txt"}) == 1, "one file");
-    expect(qoc::readFile(base / "one" / "źródło" / "a" / "b.txt") == files[4].second, "content of one file");
+    expect(qoc::readFile(base / "one" / source / "a" / "b.txt") == files[4].second, "content of one file");
     expect(qoc::extract(file, base / "subfolder", {"źródło/a/"}) == 3, "subfolder");
     expect(refuses([&] { qoc::extract(file, base / "none", {"źródło/missing"}); }), "file that does not exist");
 
     // A malicious archive: the path leads out of the folder.
     for (const std::string path : {"../escape.txt", "/escape.txt", "a/../../escape.txt"}) {
         qoc::Bytes evil;
-        qoc::put(evil, 12 + 18 + path.size(), 8);
+        qoc::put(evil, 12 + qoc::entrySize + path.size(), 8);
         qoc::put(evil, 1, 4);
         qoc::put(evil, 2, 8);
         qoc::put(evil, 0, 8);
+        qoc::put(evil, 0, 1);
         qoc::put(evil, path.size(), 2);
         evil.insert(evil.end(), path.begin(), path.end());
         qoc::append(evil, text("ha"));

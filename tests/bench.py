@@ -154,7 +154,7 @@ def main():
         lines.append(f'| {os.path.basename(source)} ({size_of(source) / 1e6:.1f} MB) | ' + ' | '.join(row[t] for t in titles) + ' |')
 
     print('in memory, with 1, 2, 4... threads:')
-    memory = subprocess.run([BENCH, *sources], check=True, stdout=subprocess.PIPE).stdout.decode('utf-8')
+    memory = subprocess.run([BENCH, *sources], check=True, stdout=subprocess.PIPE).stdout.decode('utf-8').replace('\r\n', '\n')
     print(memory)
     lines += ['', 'In memory, without the disk. Speeds in MB/s for a growing number of threads:', '', memory]
     remove(WORK)

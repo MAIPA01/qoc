@@ -1,6 +1,9 @@
 // Measures how fast QOC works in memory, without the disk, and how well unpacking uses many cores.
 //   qoc_bench FILE_OR_FOLDER...
 #include <qoc/qoc_archive.hpp>
+#include <chrono>
+#include <cstdio>
+#include <expected>
 #include <print>
 
 // The shortest of several runs, in seconds. The others were disturbed by something.

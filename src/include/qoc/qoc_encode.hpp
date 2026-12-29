@@ -1154,7 +1154,7 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
         if (s.level < Level::Ultra) {
             size_t waiting = 0;
             for (const FarCopy& copy : far[i]) if (copy.waits) waiting += std::min(copy.end, ends[i]) - copy.start;
-            if (waiting < pieces[i].size / 20) std::erase_if(far[i], &FarCopy::waits);
+            if (waiting < pieces[i].size / 20) std::erase_if(far[i], [](const FarCopy& copy) { return copy.waits; });
         }
         const ChunkSettings& c = pieces[i].settings;
         // Ultra mode also searches the last 2 MB before the chunk thoroughly; otherwise the start of the chunk would not know short repeats.

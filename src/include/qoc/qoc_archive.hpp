@@ -4,6 +4,7 @@
 //
 //   list:      size of the whole list (8 bytes), number of entries (4 bytes), entries
 //   entry:     size of the file (8), time of change (8, seconds since 1970, UTC),
+//              1 if it is a program to run, otherwise 0 (1),
 //              length of the path (2), path in UTF-8 with slashes "/"
 //   contents:  all files one after another, in the same order as in the list
 //
@@ -83,13 +84,35 @@ struct Entry {
     std::string path;
     std::uint64_t size = 0;
     std::int64_t time = 0;
+    bool program = false;     // may it be run? For example a program or a script
     std::uint64_t start = 0;  // where its content starts in the data
     bool isFolder() const { return path.ends_with('/'); }
 };
 
+// May this file be run? Linux and macOS remember that for every file. Windows does not: there the
+// extension decides, so files packed on Windows are not marked, and the mark is ignored when unpacking.
+inline bool isProgram([[maybe_unused]] const fs::path& name) {
+#ifdef _WIN32
+    return false;
+#else
+    return (fs::status(name).permissions() & fs::perms::owner_exec) != fs::perms::none;
+#endif
+}
+inline void makeProgram([[maybe_unused]] const fs::path& name) {
+#ifndef _WIN32
+    // Whoever may read the file may also run it.
+    const fs::perms now = fs::status(name).permissions();
+    fs::perms more = fs::perms::owner_exec;
+    if ((now & fs::perms::group_read) != fs::perms::none) more |= fs::perms::group_exec;
+    if ((now & fs::perms::others_read) != fs::perms::none) more |= fs::perms::others_exec;
+    fs::permissions(name, more, fs::perm_options::add);
+#endif
+}
+
 // The content of each file starts at an offset divisible by 24; gaps are filled with zeros. This way units
 // of 2, 3, 4 or 8 bytes lie the same way in every file and pack better.
 constexpr std::uint64_t fileAlign = 24;
+constexpr std::uint64_t entrySize = 19;  // bytes of an entry in the list, without its path
 constexpr std::uint64_t aligned(std::uint64_t position) { return (position + fileAlign - 1) / fileAlign * fileAlign; }
 
 // Turns a folder into data to pack. `leaveOut` tells which files not to take.
@@ -100,14 +123,14 @@ Bytes packFolder(const fs::path& folder, auto&& leaveOut, size_t& skipped) {
     const std::string top = root.has_filename() ? toText(root.filename()) + "/" : "";
 
     std::vector<Entry> entries;
-    if (!top.empty()) entries.push_back({top, 0, readTime(root)});
+    if (!top.empty()) entries.push_back({top, 0, readTime(root), false});
     for (const fs::directory_entry& item : fs::recursive_directory_iterator(root)) {
         const std::string path = top + toText(item.path().lexically_relative(root));
         if (path.size() > 65000) fail("path too long: " + path);
         if (item.is_symlink()) ++skipped;
-        else if (item.is_directory()) entries.push_back({path + "/", 0, readTime(item.path())});
+        else if (item.is_directory()) entries.push_back({path + "/", 0, readTime(item.path()), false});
         else if (!item.is_regular_file()) ++skipped;
-        else if (!leaveOut(item.path())) entries.push_back({path, item.file_size(), readTime(item.path())});
+        else if (!leaveOut(item.path())) entries.push_back({path, item.file_size(), readTime(item.path()), isProgram(item.path())});
     }
     // First the folders, then files by extension: similar files lie side by side and pack better.
     std::ranges::sort(entries, {}, [](const Entry& entry) {
@@ -115,7 +138,7 @@ Bytes packFolder(const fs::path& folder, auto&& leaveOut, size_t& skipped) {
     });
 
     std::uint64_t listSize = 12, contentSize = 0;
-    for (const Entry& entry : entries) listSize += 18 + entry.path.size(), contentSize += entry.size + fileAlign;
+    for (const Entry& entry : entries) listSize += entrySize + entry.path.size(), contentSize += entry.size + fileAlign;
     Bytes data;
     data.reserve(listSize + contentSize);
     put(data, listSize, 8);
@@ -123,6 +146,7 @@ Bytes packFolder(const fs::path& folder, auto&& leaveOut, size_t& skipped) {
     for (const Entry& entry : entries) {
         put(data, entry.size, 8);
         put(data, static_cast<std::uint64_t>(entry.time), 8);
+        put(data, entry.program, 1);
         put(data, entry.path.size(), 2);
         data.insert(data.end(), entry.path.begin(), entry.path.end());
     }
@@ -153,11 +177,13 @@ inline std::vector<Entry> readList(const File& file, unsigned threads = 0) {
         Entry entry;
         entry.size = reader.number(8);
         entry.time = static_cast<std::int64_t>(reader.number(8));
+        const size_t program = reader.byte();
+        entry.program = program == 1;
         const View path = reader.take(reader.number(2));
         entry.path.assign(path.begin(), path.end());
         if (!entry.isFolder()) start = aligned(start);
         entry.start = start;
-        if (reader.failed || entry.path.empty() || start > file.size || entry.size > file.size - start || (entry.isFolder() && entry.size > 0))
+        if (reader.failed || program > 1 || entry.path.empty() || start > file.size || entry.size > file.size - start || (entry.isFolder() && entry.size > 0))
             fail("the archive is damaged (list of files)");
         start += entry.size;
         entries.push_back(std::move(entry));
@@ -221,6 +247,7 @@ inline size_t extract(const File& file, const fs::path& target, const std::vecto
         try {
             const fs::path path = target / toPath(entry.path);
             writeFile(path, View(data).subspan(entry.start - begin, entry.size));
+            if (entry.program) makeProgram(path);
             writeTime(path, entry.time);
             ++files;
         } catch (...) {
