@@ -21,7 +21,7 @@ constexpr const char* help =
     "                         2 albo max    jeszcze mniejszy, jeszcze wolniej\n"
     "                         3 albo ultra  najmniejszy plik, najwolniej\n"
     "  -r, --rans             skracaj bajty: mniejszy plik, trochę wolniej\n"
-    "  -c, --chunk 4M         największy chunk, 1K-64M (domyślnie 4M, a dla ultra i folderów 8M)\n"
+    "  -c, --chunk 4M         największy chunk, 1K-64M (domyślnie 4M, dla ultra 8M)\n"
     "  -p, --package 100M     podziel na paczki najwyżej tej wielkości: wynik.qoc, wynik.001.qoc, ...\n"
     "\n"
     "Każdy chunk sam wybiera jednostkę i filtr. Można mu pomóc albo go zmusić:\n"
@@ -183,7 +183,7 @@ void compress(Options o) {
         data = qoc::packFolder(input, [&](const fs::path& file) { return mainName(fs::weakly_canonical(file)) == self; }, skipped);
         if (skipped > 0) std::println("pominięto dowiązania i pliki specjalne: {}", skipped);
         o.settings.archive = true;
-        if (!o.chunkGiven) o.settings.chunk = 8u << 20;  // w folderze podobne pliki leżą daleko od siebie
+        if (!o.chunkGiven && o.settings.level == qoc::Level::Fast) o.settings.chunk = 8u << 20;  // w folderze podobne pliki leżą daleko od siebie
     } else {
         data = readFile(input);
     }

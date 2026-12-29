@@ -102,11 +102,46 @@ void testEnding() {
     std::println("koniec pliku OK");
 }
 
+// Chunki, które kopiują z wcześniejszych: różne wielkości, filtry i liczby wątków.
+void testLinked() {
+    std::mt19937 rng(3);
+    qoc::Bytes once(90000);
+    for (size_t i = 0; i < once.size(); ++i) once[i] = static_cast<qoc::Byte>(rng() % 9 == 0 ? 0xE8 : i / 7 % 5 == 0 ? 0 : rng());
+    qoc::Bytes data;
+    for (size_t k = 0; k < 5; ++k) {
+        qoc::append(data, qoc::View(once).subspan(k * 97));
+        for (int m = 0; m < 20; ++m) data[rng() % data.size()] ^= 1;
+    }
+    size_t linked = 0;
+    for (const size_t chunk : {3000, 65536, 100000})
+        for (const auto level : {qoc::Level::High, qoc::Level::Max})
+            for (const size_t unit : {1, 3, 200})
+                for (int filter = -1; filter < 3; ++filter)
+                    for (const unsigned threads : {1u, 7u}) {
+                        qoc::Settings s;
+                        s.chunk = chunk;
+                        s.level = level;
+                        s.unit = unit;
+                        s.forceUnit = true;
+                        s.rans = threads > 1;
+                        if (filter >= 0) s.filter = static_cast<qoc::Filter>(filter);
+                        const qoc::Bytes packed = qoc::encode(data, s);
+                        expect(qoc::decode(packed, threads) == data, "chunki kopiujące z wcześniejszych");
+                        const qoc::File file = qoc::orFail(qoc::open(packed));
+                        for (const auto& c : file.chunks) linked += c.settings.linked;
+                        const auto part = qoc::decodeRange(file, 200000, 1000, threads);
+                        expect(part && std::ranges::equal(*part, qoc::View(data).subspan(200000, 1000)), "fragment danych");
+                    }
+    expect(linked > 0, "żaden chunk nie korzysta z wcześniejszych");
+    std::println("łańcuchy chunków OK");
+}
+
 // Liczba losowych prób: qoc_test 30000. Bez niej 2000.
 int main(int argc, char** argv) {
     const int attempts = argc > 1 ? std::stoi(argv[1]) : 2000;
     testFolders();
     testEnding();
+    testLinked();
     std::mt19937 rng(1);
     auto r = [&](size_t n) { return static_cast<size_t>(rng() % n); };
     size_t accepted = 0, rejected = 0, damagedButAccepted = 0;

@@ -60,7 +60,7 @@ The file format is described in the [specification](docs/qoc-specification-en.pd
 
 ### 1. Choose the settings
 
-The data is cut into pieces of 1 MB (2 MB in `fast`). For each piece the encoder looks for the best unit, filter and step:
+The data is cut into pieces of 1 MB (2 MB in `fast` and `high`). For each piece the encoder looks for the best unit, filter and step:
 
 1. Take a small sample: 4 slices of 8 KB, spread evenly over the piece.
 2. Pack the sample in `fast` mode with units of 1, 2, 3, 4 and 8 bytes.
@@ -72,7 +72,9 @@ Anything other than the default unit without a filter must win by at least 3%, b
 
 ### 2. Split into chunks
 
-A new chunk cannot refer to earlier data, so splitting has a price. A piece joins the previous area if that area's settings are at most about 6% worse for it than its own. Areas larger than the chunk limit are then split into equal parts, so that all threads get the same amount of work. The limit is 4 MB, or 8 MB for `ultra` and folders.
+A new chunk starts with an empty memory for short repeats, so splitting has a price. A piece joins the previous area if that area's settings are at most about 6% worse for it than its own. Areas larger than the chunk limit are then split into equal parts, so that all threads get the same amount of work. The limit is 4 MB, or 8 MB for `ultra` and for folders in `fast`.
+
+Except in `fast`, chunks are linked: a chunk may copy from the chunks before it, up to 64 MB at a time. This keeps many threads busy without losing distant repeats.
 
 ### 3. Find repeats
 
@@ -82,6 +84,8 @@ A new chunk cannot refer to earlier data, so splitting has a price. A piece join
 | `high` | tables for the first 3, 4 and 8 bytes, plus links to up to 16 older places |
 | `max` | a binary tree sorted by content, up to 10 steps deep |
 | `ultra` | the same tree, up to 24 steps deep |
+
+These searches only look inside one chunk. Long repeats from earlier chunks are found by a separate, very fast pass over all linked chunks. It remembers about every fourth place, chosen by content instead of position, so two copies of the same data always share remembered places. In a folder, files are sorted by extension, which puts similar data close together.
 
 Walking down the tree compares the current data with places that are more and more similar, so long matches are found in a few steps. Most of that time is spent waiting for memory. The encoder therefore runs 32 searches at once and advances them in turn. Two searches in the same tree never overlap.
 

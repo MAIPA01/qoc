@@ -17,6 +17,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 #include <qoc/qoc_encode.hpp>
 
@@ -99,7 +100,10 @@ Bytes packFolder(const fs::path& folder, auto&& leaveOut, size_t& skipped) {
         else if (!item.is_regular_file()) ++skipped;
         else if (!leaveOut(item.path())) entries.push_back({path, item.file_size(), readTime(item.path())});
     }
-    std::ranges::sort(entries, {}, &Entry::path);
+    // Najpierw foldery, potem pliki według rozszerzenia: podobne pliki leżą obok siebie i lepiej się pakują.
+    std::ranges::sort(entries, {}, [](const Entry& entry) {
+        return std::tuple(!entry.isFolder(), toPath(entry.path).extension(), entry.path);
+    });
 
     std::uint64_t listSize = 12, contentSize = 0;
     for (const Entry& entry : entries) listSize += 18 + entry.path.size(), contentSize += entry.size;

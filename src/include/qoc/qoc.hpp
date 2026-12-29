@@ -83,6 +83,7 @@ struct ChunkSettings {
     Filter filter = Filter::None;
     size_t step = 1;  // w jednostkach; przy filtrze delta jednostka to zawsze 1 bajt
     bool splitFresh = false;  // nowe jednostki w 16 ciągach, patrz kindOf
+    bool linked = false;      // może kopiować z wcześniejszych chunków
     bool operator==(const ChunkSettings&) const = default;
 };
 
@@ -131,8 +132,25 @@ inline void inParallel(size_t count, unsigned threads, auto&& job) {
     for (auto& helper : helpers) helper.join();
 }
 
-// Odtwarza jeden chunk. Zwraca false, gdy zawartość nie ma sensu.
-inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bool useRans) {
+// Ile bajtów każdego chunka już odtworzono? Dzięki temu wątek, który potrzebuje danych
+// z wcześniejszego chunka, wie, czy musi poczekać na inny wątek.
+class Progress {
+public:
+    explicit Progress(size_t chunks) : done_(chunks) {}
+    void set(size_t chunk, size_t bytes) { done_[chunk].store(bytes, std::memory_order_release); }
+    void waitFor(size_t chunk, size_t bytes) const {
+        while (done_[chunk].load(std::memory_order_acquire) < bytes) std::this_thread::yield();
+    }
+
+private:
+    std::vector<std::atomic<size_t>> done_;
+};
+
+// Odtwarza dane jednego chunka, jeszcze bez cofania filtra. Zwraca false, gdy zawartość nie ma sensu.
+//   before             ile bajtów łańcucha leży w pamięci tuż przed `out`
+//   needEarlier(a, b)  czeka na bajty łańcucha, które leżą od a do b bajtów przed `out`
+//   ready(n)           ogłasza, że gotowe jest n bajtów `out`
+inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bool useRans, size_t before, auto&& needEarlier, auto&& ready) {
     if (in.size() == out.size()) {
         std::ranges::copy(in, out.begin());
         return true;
@@ -165,6 +183,7 @@ inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bo
         }
     };
 
+    size_t announced = 0;
     for (size_t to = 0; to < end;) {
         const size_t first = from(afterData ? TagsAfterData : Tags).byte();
         const Tag tag = first >= 128 ? Copy : first < 64 ? Data : Tag(first & 0b111'00000);
@@ -189,7 +208,11 @@ inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bo
         }
 
         const size_t bytes = count * unit, back = distance * unit;
-        if (bytes > end - to || (tag != Data && back > to)) return false;
+        if (bytes > end - to) return false;
+        if (tag != Data && back > to) {
+            if (back > before + to) return false;
+            needEarlier(back - to, back > to + bytes ? back - to - bytes : 0);
+        }
         Byte* target = &out[to];
 
         if (tag == Data) {
@@ -205,11 +228,15 @@ inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bo
         }
         afterData = tag == Data;
         to += bytes;
+        if (to - announced >= 1 << 14) ready(announced = to);  // nie za często, bo to kosztuje
     }
     takeFresh(end, out.size() - end);
-    if (c.filter == Filter::X86) x86Filter(out, false);
-    if (c.filter == Filter::Delta) deltaInverse(out, c.step);
     return std::ranges::all_of(readers | std::views::take(streams), [](const Reader& r) { return r.finished(); });
+}
+
+inline void undoFilter(std::span<Byte> data, const ChunkSettings& c) {
+    if (c.filter == Filter::X86) x86Filter(data, false);
+    if (c.filter == Filter::Delta) deltaInverse(data, c.step);
 }
 
 // Czy dane zaczynają się jak plik QOC: znaki "qoc" i flagi, z których używamy tylko dwóch bitów?
@@ -269,8 +296,9 @@ inline std::expected<File, std::string_view> open(View in) {
         const size_t filterByte = reader.byte(), filter = filterByte & 15;
         c.filter = static_cast<Filter>(filter);
         c.splitFresh = filterByte & 16;
+        c.linked = filterByte & 32;
         c.step = reader.number(2);
-        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 2 || filterByte > 31 || (c.splitFresh && !file.rans) || c.step == 0) return std::unexpected("plik jest uszkodzony (nagłówek chunka)");
+        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 2 || filterByte > 63 || (c.splitFresh && !file.rans) || (c.linked && file.chunks.empty()) || c.step == 0) return std::unexpected("plik jest uszkodzony (nagłówek chunka)");
         file.chunks.push_back({start, chunkSize, sum, c, reader.take(bytes)});
         start += chunkSize;
     }
@@ -279,7 +307,8 @@ inline std::expected<File, std::string_view> open(View in) {
     return file;
 }
 
-// Rozpakowuje `length` bajtów danych od miejsca `begin`. Rusza tylko te chunki, w których leżą.
+// Rozpakowuje `length` bajtów danych od miejsca `begin`. Rusza tylko te chunki, w których leżą,
+// i wcześniejsze z tego samego łańcucha.
 inline std::expected<Bytes, std::string_view> decodeRange(const File& file, std::uint64_t begin, std::uint64_t length, unsigned threads = 0) {
     if (begin > file.size || length > file.size - begin) return std::unexpected("plik jest uszkodzony (miejsce poza danymi)");
     if (length == 0) return Bytes{};
@@ -287,15 +316,42 @@ inline std::expected<Bytes, std::string_view> decodeRange(const File& file, std:
     auto chunkAt = [&](std::uint64_t place) {
         return static_cast<size_t>(std::ranges::upper_bound(file.chunks, place, {}, &File::Chunk::start) - file.chunks.begin()) - 1;
     };
-    const size_t first = chunkAt(begin), last = chunkAt(begin + length - 1);
+    size_t first = chunkAt(begin);
+    const size_t last = chunkAt(begin + length - 1);
+    while (file.chunks[first].settings.linked) --first;
     const std::uint64_t start = file.chunks[first].start;
 
     Bytes out(file.chunks[last].start + file.chunks[last].size - start);
     std::atomic<bool> ok = true;
-    inParallel(last - first + 1, threads, [&](size_t i) {
+    const size_t count = last - first + 1;
+    auto pieceOf = [&](size_t i) { return std::span(out).subspan(file.chunks[first + i].start - start, file.chunks[first + i].size); };
+    auto check = [&](size_t i) { if (checksum(pieceOf(i)) != file.chunks[first + i].sum) ok = false; };
+
+    // Najpierw wszystkie chunki bez cofania filtrów, bo następne mogą z nich kopiować. inParallel zaczyna
+    // je po kolei, więc ten, na który czekamy, zawsze już pracuje albo jest gotowy.
+    Progress progress(count);
+    inParallel(count, threads, [&](size_t i) {
         const File::Chunk& chunk = file.chunks[first + i];
-        const auto piece = std::span(out).subspan(chunk.start - start, chunk.size);
-        if (!decodeChunk(chunk.content, piece, chunk.settings, file.rans) || checksum(piece) != chunk.sum) ok = false;
+        size_t chain = i;  // pierwszy chunk łańcucha
+        while (file.chunks[first + chain].settings.linked) --chain;
+        const auto needEarlier = [&](size_t farther, size_t nearer) {
+            const std::uint64_t from = chunk.start - farther, to = chunk.start - nearer;
+            for (size_t k = i; k-- > chain;) {
+                const File::Chunk& earlier = file.chunks[first + k];
+                if (earlier.start < to) progress.waitFor(k, static_cast<size_t>(std::min<std::uint64_t>(to - earlier.start, earlier.size)));
+                if (earlier.start <= from) break;
+            }
+        };
+        const auto before = static_cast<size_t>(chunk.start - file.chunks[first + chain].start);
+        if (!decodeChunk(chunk.content, pieceOf(i), chunk.settings, file.rans, before, needEarlier, [&](size_t n) { progress.set(i, n); })) ok = false;
+        progress.set(i, chunk.size);  // także po błędzie, żeby nikt nie czekał bez końca
+        if (chunk.settings.filter == Filter::None) check(i);
+    });
+    inParallel(count, threads, [&](size_t i) {
+        const File::Chunk& chunk = file.chunks[first + i];
+        if (!ok || chunk.settings.filter == Filter::None) return;
+        undoFilter(pieceOf(i), chunk.settings);
+        check(i);
     });
     if (!ok) return std::unexpected("plik jest uszkodzony (suma kontrolna się nie zgadza)");
     out.resize(begin - start + length);
