@@ -60,7 +60,7 @@ enum Tag : Byte { Data = 0b00'000000, Copy2 = 0b010'00000, Diff = 0b011'00000, C
 // Rodzaje części bloków, czyli osobne ciągi przy rANS.
 //   Po DATA prawie nigdy nie stoi drugi DATA, więc następny pierwszy bajt łatwiej odgadnąć.
 //   Dlatego ma osobny ciąg. Tak samo osobno idzie każdy bajt odległości każdej wielkości.
-enum Part { Tags, TagsAfterData, Extra, Differences, Distance1, Distance2, Distance3 = Distance2 + 2, Fresh = Distance3 + 3, partCount };
+enum Part { Tags, TagsAfterData, Extra, Differences, Distance1, Distance2, Distance3 = Distance2 + 2, Fresh = Distance3 + 4, partCount };
 
 // Ciąg dla bajtu numer `i` (od najmłodszego) w odległości zapisanej na `size` bajtach.
 constexpr Part distancePart(size_t size, size_t i) { return Part((size == 1 ? Distance1 : size == 2 ? Distance2 : Distance3) + i); }
@@ -74,7 +74,8 @@ constexpr size_t kindOf(Byte neighbour) { return neighbour >> 4; }
 constexpr size_t maxData = 64;
 constexpr size_t maxCount = 287;      // COPY, COPY2: 32 + extra
 constexpr size_t maxDiffCount = 271;  // DIFF: 16 + extra
-constexpr size_t maxDistance = 1u << 24;
+constexpr size_t maxDistance = 1u << 24;                  // na 3 bajtach
+constexpr size_t maxWideDistance = ~std::uint32_t{0};     // na 4 bajtach, patrz ChunkSettings::wide
 
 enum class Filter : Byte { None, X86, Delta, UnitByte, UnitByteStep, Predict16 };
 
@@ -86,6 +87,7 @@ struct ChunkSettings {
     size_t phase = 0;  // UnitByte: który bajt jednostki odejmujemy; Predict16: od którego bajtu zaczynają się liczby
     bool splitFresh = false;  // nowe jednostki w 16 ciągach, patrz kindOf
     bool linked = false;      // może kopiować z wcześniejszych chunków
+    bool wide = false;        // największe odległości zajmują 4 bajty zamiast 3
     bool operator==(const ChunkSettings&) const = default;
 };
 
@@ -241,12 +243,12 @@ inline void addDifferences(Byte* target, const Byte* source, const Byte* packed,
 template <bool Rans>
 bool decodeBlocks(std::span<Reader> streams, std::span<Byte> out, const ChunkSettings& c, size_t before, auto&& needEarlier, auto&& ready) {
     // Kopie w zmiennych lokalnych, żeby kompilator mógł je trzymać w rejestrach.
-    Reader tags = streams[0], afterDataTags, extra, differences, near, middle0, middle1, far0, far1, far2;
+    Reader tags = streams[0], afterDataTags, extra, differences, near, middle0, middle1, far0, far1, far2, far3;
     std::array<Reader, freshKinds> fresh;
     if constexpr (Rans) {
         afterDataTags = streams[TagsAfterData], extra = streams[Extra], differences = streams[Differences], near = streams[Distance1];
         middle0 = streams[Distance2], middle1 = streams[Distance2 + 1];
-        far0 = streams[Distance3], far1 = streams[Distance3 + 1], far2 = streams[Distance3 + 2];
+        far0 = streams[Distance3], far1 = streams[Distance3 + 1], far2 = streams[Distance3 + 2], far3 = streams[Distance3 + 3];
         std::ranges::copy(streams.subspan(Fresh), fresh.begin());
     }
     auto from = [&](Reader& stream) -> Reader& {
@@ -299,7 +301,10 @@ bool decodeBlocks(std::span<Reader> streams, std::span<Byte> out, const ChunkSet
                 secondDistance = lastDistance;
                 if (distanceSize == 1) lastDistance = 1 + from(near).byte();
                 if (distanceSize == 2) lastDistance = 1 + from(middle0).byte(), lastDistance += from(middle1).byte() << 8;
-                if (distanceSize == 3) lastDistance = 1 + from(far0).byte(), lastDistance += from(far1).byte() << 8, lastDistance += from(far2).byte() << 16;
+                if (distanceSize == 3) {
+                    lastDistance = 1 + from(far0).byte(), lastDistance += from(far1).byte() << 8, lastDistance += from(far2).byte() << 16;
+                    if (c.wide) lastDistance += from(far3).byte() << 24;
+                }
             }
             distance = lastDistance;
         } else if (tag == Copy2) {
@@ -335,7 +340,7 @@ bool decodeBlocks(std::span<Reader> streams, std::span<Byte> out, const ChunkSet
     // Wszystko musi być przeczytane do końca.
     const auto finished = [](const Reader& r) { return r.finished(); };
     if constexpr (!Rans) return tags.finished();
-    for (const Reader& r : {tags, afterDataTags, extra, differences, near, middle0, middle1, far0, far1, far2})
+    for (const Reader& r : {tags, afterDataTags, extra, differences, near, middle0, middle1, far0, far1, far2, far3})
         if (!r.finished()) return false;
     return std::ranges::all_of(fresh, finished);
 }
@@ -356,6 +361,7 @@ inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bo
     thread_local std::array<Bytes, Fresh + freshKinds> parts;
     std::array<Reader, Fresh + freshKinds> readers;
     for (size_t i = 0; i < Fresh + (c.splitFresh ? freshKinds : 1); ++i) {
+        if (i == Distance3 + 3 && !c.wide) continue;  // tego ciągu nie ma
         if (!rans::unpack(packed, parts[i], 2 * out.size())) return false;
         readers[i] = Reader(parts[i]);
     }
@@ -436,8 +442,9 @@ inline std::expected<File, std::string_view> open(View in) {
         const auto sum = static_cast<std::uint32_t>(reader.number(4));
         ChunkSettings c;
         c.unit = reader.byte();
-        const size_t filterByte = reader.byte(), filter = filterByte & 15;
+        const size_t filterByte = reader.byte(), filter = filterByte & 7;
         c.filter = static_cast<Filter>(filter);
+        c.wide = filterByte & 8;
         c.splitFresh = filterByte & 16;
         c.linked = filterByte & 32;
         c.phase = filterByte >> 6;

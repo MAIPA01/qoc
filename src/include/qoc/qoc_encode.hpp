@@ -36,7 +36,7 @@ enum class Level {
 constexpr size_t defaultChunk(Level level) { return level == Level::Ultra ? 8u << 20 : 4u << 20; }
 
 // Tyle danych pakujemy razem, jako łańcuch chunków, które mogą kopiować z wcześniejszych chunków.
-constexpr size_t chainSize = 64u << 20;
+constexpr size_t chainSize = 256u << 20;
 
 struct Settings {
     size_t unit = 1;               // podstawowa jednostka: chunk użyje innej tylko wtedy, gdy wyraźnie pomaga
@@ -49,7 +49,7 @@ struct Settings {
     unsigned threads = 0;          // 0 = tyle, ile ma procesor
 };
 
-// Ile bajtów zajmuje odległość w bloku COPY?
+// Ile bajtów zajmuje odległość w bloku COPY? Gdy chunk jest `wide`, zamiast 3 bajtów są 4.
 constexpr size_t distanceBytes(size_t distance) { return distance <= 1u << 8 ? 1 : distance <= 1u << 16 ? 2 : 3; }
 
 // Ile jednostek potrzeba, żeby miały razem co najmniej tyle bajtów?
@@ -313,7 +313,7 @@ struct FarCopy {
 // ten chunk, choć szukanie dopiero idzie dalej. `ends` mówi, gdzie w `in` kończą się chunki.
 inline void findFar(View in, std::span<const size_t> ends, std::span<std::vector<FarCopy>> found, auto&& ready) {
     constexpr size_t near = 1 << 16, shortest = 16;
-    const size_t places = std::bit_ceil(std::clamp<size_t>(in.size() / 8, 1 << 10, 1 << 21));
+    const size_t places = std::bit_ceil(std::clamp<size_t>(in.size() / 8, 1 << 10, 1 << 22));
     constexpr std::uint32_t none = ~std::uint32_t{0};
     std::vector<std::uint32_t> last(places, none);
     size_t chunk = 0;  // pierwszy chunk, którego lista nie jest gotowa
@@ -337,7 +337,7 @@ inline void findFar(View in, std::span<const size_t> ends, std::span<std::vector
         for (size_t i = 0; i < count; ++i) {
             const size_t pos = samples[i].pos;
             const std::uint32_t old = std::exchange(last[samples[i].slot], samples[i].pos);
-            if (pos < done || old == none || pos - old <= near || pos - old > maxDistance) continue;
+            if (pos < done || old == none || pos - old <= near) continue;
             const size_t before = commonBytesBefore(&in[old], &in[pos], std::min<size_t>(old, pos - done));
             const size_t after = commonBytes(&in[old], &in[pos], in.size() - pos);
             if (before + after < shortest) continue;
@@ -357,6 +357,7 @@ struct Segment {
     View data;
     size_t before = 0;  // ile bajtów łańcucha leży przed nim
     std::span<const FarCopy> far;
+    bool wide = false;  // czy któraś odległość potrzebuje 4 bajtów?
 
     // Ile jednostek od `pos` obejmuje dalekie powtórzenie? `pos` może tylko rosnąć. Odległość też w jednostkach.
     size_t farCount(size_t pos, size_t unit, size_t& distance) {
@@ -429,7 +430,7 @@ template <size_t Fixed>
 class BlockWriter {
 public:
     // `splitGain`: jaką część bajtów z DATA musi oszczędzić podział na 16 ciągów, żeby z niego skorzystać.
-    BlockWriter(View in, size_t unit, bool rans, double splitGain = 0) : in_(in), unit_(unit), rans_(rans), splitGain_(splitGain) { to(Tags).reserve(in.size() / 2); }
+    BlockWriter(View in, size_t unit, bool rans, bool wide, double splitGain = 0) : in_(in), unit_(unit), rans_(rans), wide_(wide), splitGain_(splitGain) { to(Tags).reserve(in.size() / 2); }
 
     size_t position() const { return pos_; }
     size_t lastDistance() const { return lastDistance_; }  // odległość z poprzedniego COPY
@@ -449,7 +450,7 @@ public:
             const size_t bytes = block.distance == lastDistance_ ? 0 : distanceBytes(block.distance);
             const size_t d = block.distance - 1;
             putCount(Copy | bytes << 5, block.count, 31);
-            for (size_t i = 0; i < bytes; ++i) put(to(distancePart(bytes, i)), d >> (8 * i) & 255, 1);
+            for (size_t i = 0; i < bytes + (bytes == 3 && wide_); ++i) put(to(distancePart(bytes, i)), d >> (8 * i) & 255, 1);
             if (bytes > 0) secondDistance_ = std::exchange(lastDistance_, block.distance);
         }
         if (block.tag == Diff) {
@@ -469,7 +470,8 @@ public:
         putFresh(pos_ * unit(), in_.size() - pos_ * unit());  // reszta, gdy chunk nie dzieli się przez jednostkę
         if (!rans_) return {std::move(parts_[0])};
         Packed packed;
-        for (size_t p = 0; p < Fresh; ++p) rans::pack(parts_[p], packed.content);
+        for (size_t p = 0; p < Fresh; ++p)
+            if (p != Distance3 + 3 || wide_) rans::pack(parts_[p], packed.content);
 
         // Nowe jednostki: jeden ciąg czy 16? Policz bajty w kolejnych kawałkach i wybierz krótszy zapis.
         // Porcja z 16 ciągów obejmuje dłuższy kawałek danych, dlatego liczymy je co 8 zwykłych porcji.
@@ -525,7 +527,7 @@ private:
 
     View in_;
     size_t unit_;
-    bool rans_;
+    bool rans_, wide_;
     double splitGain_;
     std::array<Bytes, partCount> parts_;
     Bytes neighbours_;
@@ -581,7 +583,7 @@ void planGreedy(Segment segment, size_t anyUnit, size_t diffStep, bool strong, B
         }
         size_t farDistance = 0;
         if (const size_t n = std::min(segment.farCount(pos, unit, farDistance), maxCount); n > 0) {
-            offer(Copy, n, 1 + distanceBytes(farDistance) + (n >= 32), farDistance);
+            offer(Copy, n, 1 + distanceBytes(farDistance) + (n >= 32) + (farDistance > maxDistance), farDistance);
             if (n * unit >= goodEnough) return std::pair(best, bestSaved);
         }
         history.search(pos, [&](size_t distance) {
@@ -779,7 +781,7 @@ void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, boo
             // Koszt odległości w COPY, bez pierwszego bajtu.
             auto distancePrice = [&](size_t distance, size_t bytes) {
                 std::uint32_t sum = 0;
-                for (size_t b = 0; b < bytes; ++b) sum += costs.byte[distancePart(bytes, b)][(distance - 1) >> (8 * b) & 255];
+                for (size_t b = 0; b < bytes + (bytes == 3 && segment.wide); ++b) sum += costs.byte[distancePart(bytes, b)][(distance - 1) >> (8 * b) & 255];
                 return sum;
             };
             size_t farDistance = 0;
@@ -852,7 +854,7 @@ void packSegment(const Segment& segment, const Settings& s, const ChunkSettings&
 
     const bool route = s.level >= Level::Max;  // szukać najtańszej trasy?
     // 16 ciągów rozpakowuje się wolniej, więc szybsze tryby używają ich tylko przy wyraźnym zysku.
-    BlockWriter<Fixed> greedy(in, c.unit, s.rans, 0.05);
+    BlockWriter<Fixed> greedy(in, c.unit, s.rans, segment.wide, 0.05);
     if (!route || s.rans) planGreedy(segment, c.unit, diffStep, s.level == Level::High, greedy);
     if (!route) return use(greedy);
 
@@ -860,7 +862,7 @@ void packSegment(const Segment& segment, const Settings& s, const ChunkSettings&
     Costs costs(s.rans);
     costs.learn(greedy);
     costs.startAgain();
-    BlockWriter<Fixed> best(in, c.unit, s.rans);
+    BlockWriter<Fixed> best(in, c.unit, s.rans, segment.wide);
     // DIFF jest drogi w liczeniu, więc pomijamy go, gdy szybkie pakowanie prawie go nie użyło.
     const bool useDiff = !s.rans || greedy.parts()[Differences].size() * 200 > in.size();
     // Ile średnio kosztuje jednostka, w 1/16 bita?
@@ -1011,6 +1013,31 @@ struct Piece {
     size_t sampleSize = 0;  // patrz Choice
 };
 
+// Próbka nie pokazuje dalekich powtórzeń, a filtr je psuje: zmienia bajty, więc przestają pasować do wcześniejszych.
+// Dlatego fragment, który w ponad połowie powtarza się z daleka, wraca do zwykłej jednostki bez filtra.
+inline void keepRepeats(View in, std::span<Piece> pieces, const Settings& s) {
+    const ChunkSettings plain{s.unit};
+    auto changesBytes = [&](const Piece& piece) { return piece.settings.filter != Filter::None || piece.settings.unit != plain.unit; };
+    const size_t together = std::max<size_t>(1, chainSize / pieces.front().size);  // tyle fragmentów przeszukujemy razem
+    inParallel((pieces.size() + together - 1) / together, s.threads, [&](size_t job) {
+        auto group = pieces.subspan(job * together);
+        group = group.first(std::min(together, group.size()));
+        while (!group.empty() && !changesBytes(group.back())) group = group.first(group.size() - 1);
+        if (group.empty()) return;  // zwykle tu kończymy
+
+        const size_t begin = group.front().start;
+        std::vector<size_t> ends;
+        for (const Piece& piece : group) ends.push_back(piece.start + piece.size - begin);
+        std::vector<std::vector<FarCopy>> found(group.size());
+        findFar(in.subspan(begin, ends.back()), ends, found, [](size_t) {});
+        for (size_t i = 0; i < group.size(); ++i) {
+            size_t repeated = 0;
+            for (const FarCopy& copy : found[i]) repeated += std::min(copy.end, ends[i]) - std::max(copy.start, ends[i] - group[i].size);
+            if (changesBytes(group[i]) && repeated > group[i].size / 2) group[i].settings = plain, group[i].sampleSize = 0;
+        }
+    });
+}
+
 // Dzieli dane na chunki. Najpierw tnie je na małe fragmenty i dla każdego dobiera
 // ustawienia, a potem dokleja fragment do poprzedniego chunka, jeśli tamte ustawienia
 // są dla niego prawie tak samo dobre. Nowy chunk nie widzi wcześniejszych powtórzeń,
@@ -1028,6 +1055,7 @@ inline std::vector<Piece> splitIntoChunks(View in, const Settings& s) {
         pieces[i].settings = choice.settings;
         pieces[i].sampleSize = choice.sampleSize;
     });
+    if (s.level > Level::Fast && !s.filter && !s.forceUnit && !pieces.empty()) keepRepeats(in, pieces, s);
 
     Settings quick = s;
     quick.level = Level::Fast;
@@ -1070,7 +1098,7 @@ inline Bytes finishChunk(View in, View filtered, const ChunkSettings& c, bool li
     put(out, in.size(), 4);
     put(out, checksum(in), 4);
     put(out, c.unit, 1);
-    put(out, static_cast<size_t>(c.filter) | packed.splitFresh << 4 | linked << 5 | c.phase << 6, 1);
+    put(out, static_cast<size_t>(c.filter) | packed.splitFresh << 4 | linked << 5 | c.wide << 3 | c.phase << 6, 1);
     put(out, c.step, 2);
     append(out, packed.content);
     return out;
@@ -1107,8 +1135,9 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
         if (linked && job == 0) return findFar(room, ends, far, [&](size_t k) { listed.set(k, 1); });
         const size_t i = job - linked;
         if (linked) listed.waitFor(i, 1);
-        const ChunkSettings& c = pieces[i].settings;
-        const Segment segment{data[i], pieces[i].start - begin, far[i]};
+        ChunkSettings c = pieces[i].settings;
+        c.wide = std::ranges::any_of(far[i], [&](const FarCopy& copy) { return copy.distance > maxDistance * c.unit; });
+        const Segment segment{data[i], pieces[i].start - begin, far[i], c.wide};
         withUnit(c.unit, [&]<size_t Fixed>() {
             packSegment<Fixed>(segment, s, c, [&](auto& writer) {
                 chunks[i] = finishChunk(in.subspan(pieces[i].start, pieces[i].size), data[i], c, i > 0, writer.finish());

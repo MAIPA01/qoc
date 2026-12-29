@@ -136,6 +136,21 @@ void testLinked() {
                         expect(part && std::ranges::equal(*part, qoc::View(data).subspan(200000, 1000)), "fragment danych");
                     }
     expect(linked > 0, "żaden chunk nie korzysta z wcześniejszych");
+
+    // Powtórzenie dalej niż 16 MB wymaga odległości na 4 bajtach.
+    qoc::Bytes distant((17u << 20) + 500);
+    for (auto& byte : distant) byte = static_cast<qoc::Byte>(rng());
+    qoc::append(distant, qoc::Bytes(distant.begin(), distant.begin() + 300000));
+    for (const bool rans : {false, true}) {
+        qoc::Settings s;
+        s.level = qoc::Level::High;
+        s.rans = rans;
+        const qoc::Bytes packed = qoc::encode(distant, s);
+        const qoc::File file = qoc::orFail(qoc::open(packed));
+        expect(std::ranges::any_of(file.chunks, [](const auto& c) { return c.settings.wide; }), "żaden chunk nie ma dalekiego zasięgu");
+        expect(packed.size() < distant.size() - 200000, "dalekie powtórzenie się nie skróciło");
+        expect(qoc::decode(packed) == distant, "dalekie powtórzenie");
+    }
     std::println("łańcuchy chunków OK");
 }
 

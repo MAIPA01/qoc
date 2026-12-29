@@ -86,13 +86,15 @@ The data is cut into pieces of 1 MB (2 MB in `fast` and `high`). For each piece 
 
 The encoder never looks at the type, name or header of a file. Every filter is only an operation on bytes, and the one that makes the sample smallest wins. The unit byte filter often wins for pixels and 16-bit prediction for sound, but the encoder does not know that. File extensions only decide the order of files in a folder.
 
+A piece that is mostly a distant repeat of earlier data goes back to the default unit without a filter, because a filter would change its bytes and they would no longer match. The sample cannot show that either.
+
 Anything other than the default unit without a filter must win by at least 3%, because samples can mislead. The x86 filter needs 11%: it breaks long repeats between similar programs, and a sample cannot show that.
 
 ### 2. Split into chunks
 
 A new chunk starts with an empty memory for short repeats, so splitting has a price. A piece joins the previous area if that area's settings are at most about 6% worse for it than its own. Areas larger than the chunk limit are then split into equal parts, so that all threads get the same amount of work. The limit is 4 MB, or 8 MB for `ultra` and for folders in `fast`.
 
-Except in `fast`, chunks are linked: a chunk may copy from the chunks before it, up to 64 MB at a time. This keeps many threads busy without losing distant repeats.
+Except in `fast`, chunks are linked: a chunk may copy from the chunks before it, up to 256 MB at a time. This keeps many threads busy without losing distant repeats. Distances above 16 MB need 4 bytes; a chunk switches to them only when it has such a repeat.
 
 ### 3. Find repeats
 
@@ -132,19 +134,19 @@ Nine test inputs together: code, a program, records, photos, music, raw video an
 
 | Program | Packed size | Packing | Unpacking |
 |---|---|---|---|
-| lz4 -9 | 47.7% | 31 MB/s | 919 MB/s |
-| zstd -3 | 38.9% | 203 MB/s | 801 MB/s |
-| zstd -9 | 34.7% | 55 MB/s | 756 MB/s |
-| zstd -19 --long=27 | 30.1% | 2.3 MB/s | 510 MB/s |
-| brotli -9 | 31.6% | 3.7 MB/s | 282 MB/s |
-| xz -6 | 28.0% | 2.0 MB/s | 68 MB/s |
-| RAR solid | 26.5% | 5.8 MB/s | 179 MB/s |
-| **qoc fast** | 32.4% | 57 MB/s | 250 MB/s |
-| **qoc high** | 27.1% | 27 MB/s | 289 MB/s |
-| **qoc max** | 25.8% | 10 MB/s | 279 MB/s |
-| **qoc ultra** | 25.1% | 5.7 MB/s | 275 MB/s |
+| lz4 -9 | 47.7% | 29 MB/s | 905 MB/s |
+| zstd -3 | 38.9% | 189 MB/s | 770 MB/s |
+| zstd -9 | 34.7% | 55 MB/s | 749 MB/s |
+| zstd -19 --long=27 | 30.1% | 2.2 MB/s | 514 MB/s |
+| brotli -9 | 31.6% | 3.8 MB/s | 283 MB/s |
+| xz -6 | 28.0% | 2.1 MB/s | 68 MB/s |
+| RAR solid | 26.5% | 7.2 MB/s | 181 MB/s |
+| **qoc fast** | 32.4% | 58 MB/s | 254 MB/s |
+| **qoc high** | 26.1% | 25 MB/s | 313 MB/s |
+| **qoc max** | 24.7% | 12 MB/s | 288 MB/s |
+| **qoc ultra** | 24.0% | 5.3 MB/s | 272 MB/s |
 
-The advantage comes from raw pixels, sound, video and records. For code and ordinary folders zstd is better: `zstd -19` makes smaller files (17.0% against 19.8% for `qoc high` on code) and unpacks faster. A format made for one kind of data also wins: FLAC packs the test music to 33%, `qoc high` to 45%.
+The advantage comes from raw pixels, sound, video and records. For code `zstd -19` makes smaller files (17.0% against 19.8% for `qoc high`) and unpacks faster. On the three folders `zstd -19 --long=27` and `qoc ultra` are close: 27.3%, 31.9% and 15.9% against 27.5%, 32.2% and 16.3%. A format made for one kind of data also wins: FLAC packs the test music to 33%, `qoc high` to 45%.
 
 ### Where the time goes
 
