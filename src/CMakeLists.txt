@@ -13,9 +13,33 @@ if(MINGW)
     target_link_libraries(qoc_lib INTERFACE stdc++exp)
 endif()
 
+# Szyfrowanie: #include <qoc/qoc_crypt.hpp>. Wersja biblioteki jest wskazana skrótem, więc nikt nie może jej podmienić.
+if(QOC_ENCRYPTION)
+    include(${PROJECT_SOURCE_DIR}/cmake/get_cpm.cmake)
+    CPMAddPackage(
+        NAME monocypher
+        GITHUB_REPOSITORY LoupVaillant/Monocypher
+        GIT_TAG ab2b16dd619ad5f6979a4fbe69cfa324a6fcc35f # 4.0.3
+        DOWNLOAD_ONLY YES
+    )
+    add_library(monocypher STATIC ${monocypher_SOURCE_DIR}/src/monocypher.c)
+    target_include_directories(monocypher SYSTEM PUBLIC ${monocypher_SOURCE_DIR}/src)
+    if(NOT CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT MSVC)
+        target_compile_options(monocypher PRIVATE -O2) # bez tego klucz w Debug liczyłby się bardzo długo
+    endif()
+
+    add_library(qoc_crypt INTERFACE)
+    add_library(qoc::crypt ALIAS qoc_crypt)
+    target_link_libraries(qoc_crypt INTERFACE qoc::qoc monocypher)
+    target_compile_definitions(qoc_crypt INTERFACE QOC_ENCRYPTION)
+    if(WIN32)
+        target_link_libraries(qoc_crypt INTERFACE bcrypt)
+    endif()
+endif()
+
 # Program qoc
 add_executable(qoc src/main.cpp)
-target_link_libraries(qoc PRIVATE qoc::qoc)
+target_link_libraries(qoc PRIVATE qoc::qoc $<TARGET_NAME_IF_EXISTS:qoc::crypt>)
 if(MINGW)
     target_link_options(qoc PRIVATE -municode)
 endif()

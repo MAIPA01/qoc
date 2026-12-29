@@ -1,5 +1,8 @@
 // Testy: losowe dane tam i z powrotem, celowo uszkodzone pliki i foldery.
 #include <qoc/qoc_archive.hpp>
+#ifdef QOC_ENCRYPTION
+#include <qoc/qoc_crypt.hpp>
+#endif
 #include <cstdlib>
 #include <print>
 #include <random>
@@ -157,6 +160,45 @@ void testFilters() {
     std::println("filtry OK");
 }
 
+#ifdef QOC_ENCRYPTION
+void testEncryption() {
+    const qoc::KeyCost cheap{64, 1};  // słaby klucz, tylko żeby test był szybki
+    const qoc::Secret password(std::string("długie hasło, zażółć")), other(std::string("długie hasło, zażółc"));
+    qoc::Bytes data(3000);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<qoc::Byte>(i * i / 300);
+    const qoc::Bytes file = qoc::encode(data, {});
+    const qoc::Bytes locked = qoc::encrypt(file, password, 0, cheap);
+    expect(qoc::decrypt(locked, password) == file && qoc::isWhole(locked), "szyfrowanie");
+    expect(!qoc::decrypt(locked, other), "przyjęte złe hasło");
+    expect(!qoc::open(locked), "zaszyfrowany plik otwarty bez hasła");
+    expect(qoc::encrypt(file, password, 0, cheap) != locked, "dwa szyfrowania dały to samo");
+    for (size_t i = 0; i < locked.size(); ++i) {
+        if (i >= 28 && i < 36) continue;  // koszt klucza: osobno niżej, bo może zająć dużo pamięci
+        qoc::Bytes changed = locked;
+        changed[i] ^= 1;
+        expect(!qoc::decrypt(changed, password), "przyjęty zmieniony plik");
+        expect(!qoc::decrypt(qoc::View(locked).first(i), password) && !qoc::isWhole(qoc::View(locked).first(i)), "przyjęty urwany plik");
+    }
+    qoc::Bytes changed = locked;
+    changed[28] ^= 1;
+    expect(!qoc::decrypt(changed, password), "przyjęta zmiana kosztu klucza");
+    changed[31] = 255;
+    expect(!qoc::decrypt(changed, password), "przyjęty za duży koszt klucza");
+
+    // Kilka części po 1 MB: nie wolno ich przestawić, a wielkość na granicy musi działać.
+    for (const size_t size : {size_t{0}, size_t{1}, qoc::cryptPart, qoc::cryptPart + 1, 3 * qoc::cryptPart}) {
+        const qoc::Bytes big(size, 7);
+        qoc::Bytes parts = qoc::encrypt(big, password, 3, cheap);
+        expect(qoc::decrypt(parts, password, 2) == big, "wielkość pliku w szyfrowaniu");
+        if (size < 2 * qoc::cryptPart) continue;
+        const auto first = parts.begin() + qoc::encryptedHeaderSize, second = first + static_cast<std::ptrdiff_t>(qoc::cryptPart + qoc::sealSize);
+        std::swap_ranges(first, second, second);
+        expect(!qoc::decrypt(parts, password), "przyjęte przestawione części");
+    }
+    std::println("szyfrowanie OK");
+}
+#endif
+
 // Liczba losowych prób: qoc_test 30000. Bez niej 2000.
 int main(int argc, char** argv) {
     const int attempts = argc > 1 ? std::stoi(argv[1]) : 2000;
@@ -164,6 +206,9 @@ int main(int argc, char** argv) {
     testEnding();
     testLinked();
     testFilters();
+#ifdef QOC_ENCRYPTION
+    testEncryption();
+#endif
     std::mt19937 rng(1);
     auto r = [&](size_t n) { return static_cast<size_t>(rng() % n); };
     size_t accepted = 0, rejected = 0, damagedButAccepted = 0;

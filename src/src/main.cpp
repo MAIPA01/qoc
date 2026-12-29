@@ -1,9 +1,16 @@
 // Program qoc. Wszystkie nazwy plików w środku to tekst UTF-8, także w Windows.
 
 #include <qoc/qoc_archive.hpp>
+#ifdef QOC_ENCRYPTION
+#include <qoc/qoc_crypt.hpp>
+#ifndef _WIN32
+#include <termios.h>
+#endif
+#endif
 
 #include <charconv>
 #include <cstdio>
+#include <iostream>
 #include <print>
 
 using qoc::fail, qoc::toPath, qoc::toText, qoc::readFile, qoc::writeFile;
@@ -23,6 +30,7 @@ constexpr const char* help =
     "  -r, --rans             skracaj bajty: mniejszy plik, trochę wolniej\n"
     "  -c, --chunk 4M         największy chunk, 1K-64M (domyślnie 4M, dla ultra 8M)\n"
     "  -p, --package 100M     podziel na paczki najwyżej tej wielkości: wynik.qoc, wynik.001.qoc, ...\n"
+    "  -P, --password         zaszyfruj hasłem, program sam o nie zapyta; zapomnianego nie da się odzyskać\n"
     "\n"
     "Każdy chunk sam wybiera jednostkę i filtr. Można mu pomóc albo go zmusić:\n"
     "  -u, --unit 4           podstawowa jednostka w bajtach, 1-255 (domyślnie 1);\n"
@@ -62,7 +70,7 @@ fs::path mainName(const fs::path& name) {
 
 qoc::Bytes readParts(fs::path name) {
     qoc::Bytes data = readFile(name);
-    if (const fs::path first = mainName(name); !qoc::hasHeader(data) && first != name) {
+    if (const fs::path first = mainName(name); !qoc::hasHeader(data) && !qoc::isEncrypted(data) && first != name) {
         if (!fs::exists(first)) fail("to jest jedna z paczek, a brakuje pliku głównego: " + toText(first));
         name = first;
         data = readFile(name);
@@ -95,6 +103,7 @@ struct Options {
     qoc::Settings settings;
     bool chunkGiven = false;
     std::size_t partSize = 0;         // 0 = bez paczek
+    bool encrypt = false;
     std::vector<std::string> wanted;  // pliki z -f, puste = wszystkie
 };
 
@@ -148,6 +157,7 @@ Options parseOptions(const std::vector<std::string>& args) {
         else if (is("-r", "--rans")) s.rans = true;
         else if (is("-c", "--chunk")) s.chunk = parseNumber(value(), qoc::minChunk, qoc::maxChunk), o.chunkGiven = true;
         else if (is("-p", "--package")) o.partSize = parseNumber(value(), 1024, std::size_t{1} << 50);
+        else if (is("-P", "--password")) o.encrypt = true;
         else if (is("-u", "--unit")) s.unit = parseNumber(value(), 1, qoc::maxUnit);
         else if (is("-U", "--force-unit")) s.unit = parseNumber(value(), 1, qoc::maxUnit), s.forceUnit = true;
         else if (is("-x", "--x86")) setFilter(qoc::Filter::X86);
@@ -166,11 +176,89 @@ Options parseOptions(const std::vector<std::string>& args) {
 
     const bool list = o.command == Options::Command::List, compress = o.command == Options::Command::Compress;
     if (names.size() != (list ? 2 : 3)) fail(list ? "podaj jedno archiwum: qoc list ARCHIWUM.qoc" : "podaj dwie nazwy: co i dokąd (pomoc: qoc --help)");
-    if (packing && !compress) fail("tryb, chunk, jednostkę, filtr i paczki wybiera się tylko przy pakowaniu");
+    if (packing && !compress) fail("tryb, chunk, jednostkę, filtr, paczki i hasło ustawia się tylko przy pakowaniu");
     if (!o.wanted.empty() && o.command != Options::Command::Decompress) fail("--file działa tylko przy rozpakowaniu");
     o.input = names[1];
     if (!list) o.output = names[2];
     return o;
+}
+
+#ifdef QOC_ENCRYPTION
+// Czyta hasło tak, żeby nie było go widać na ekranie. Gdy wejście to nie terminal, czyta jeden wiersz,
+// więc hasło można podać ze skryptu. W opcji programu nie wolno, bo zobaczyłyby je inne programy.
+bool isTerminal() {
+#ifdef _WIN32
+    DWORD mode = 0;
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
+#else
+    return isatty(STDIN_FILENO) != 0;
+#endif
+}
+std::string readPassword(const char* question) {
+    std::string text;
+    text.reserve(1024);  // od razu dużo miejsca, żeby hasło nie zostawiało kopii w pamięci
+    if (isTerminal()) std::print(stderr, "{}", question);
+#ifdef _WIN32
+    const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    if (GetConsoleMode(input, &mode)) {
+        std::wstring wide(512, L'\0');
+        DWORD count = 0;
+        SetConsoleMode(input, (mode & ~ENABLE_ECHO_INPUT) | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
+        const bool ok = ReadConsoleW(input, wide.data(), 511, &count, nullptr);
+        SetConsoleMode(input, mode);
+        std::println(stderr, "");
+        if (!ok) fail("nie mogę odczytać hasła");
+        while (count > 0 && (wide[count - 1] == L'\n' || wide[count - 1] == L'\r')) --count;
+        text.resize(1023);
+        text.resize(static_cast<std::size_t>(WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(count), text.data(), 1023, nullptr, nullptr)));
+        crypto_wipe(wide.data(), wide.size() * sizeof(wchar_t));
+        return text;
+    }
+    std::getline(std::cin, text);
+#else
+    termios old{};
+    const bool terminal = isTerminal() && tcgetattr(STDIN_FILENO, &old) == 0;
+    if (terminal) {
+        termios hidden = old;
+        hidden.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &hidden);
+    }
+    std::getline(std::cin, text);
+    if (terminal) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &old);
+        std::println(stderr, "");
+    }
+#endif
+    if (text.ends_with('\r')) text.pop_back();
+    return text;
+}
+#endif
+
+// Pyta o hasło do nowego archiwum i szyfruje gotowy plik.
+qoc::Bytes lockWithPassword([[maybe_unused]] const qoc::Bytes& file, [[maybe_unused]] unsigned threads) {
+#ifdef QOC_ENCRYPTION
+    const qoc::Secret password(readPassword("Hasło: "));
+    if (password.text.empty()) fail("hasło nie może być puste");
+    if (isTerminal()) {
+        if (password.text.size() < 12) std::println(stderr, "Uwaga: krótkie hasło łatwo zgadnąć. Lepiej użyć kilku losowych słów.");
+        if (qoc::Secret(readPassword("Powtórz hasło: ")).text != password.text) fail("hasła się różnią");
+    }
+    return qoc::encrypt(file, password, threads);
+#else
+    fail("ten program zbudowano bez szyfrowania (QOC_ENCRYPTION)");
+#endif
+}
+
+// Czyta archiwum, a jeśli jest zaszyfrowane, pyta o hasło.
+qoc::Bytes readArchive(const fs::path& name, [[maybe_unused]] unsigned threads) {
+    qoc::Bytes data = readParts(name);
+    if (!qoc::isEncrypted(data)) return data;
+#ifdef QOC_ENCRYPTION
+    return qoc::orFail(qoc::decrypt(data, qoc::Secret(readPassword("Hasło: ")), threads));
+#else
+    fail("plik jest zaszyfrowany, a ten program zbudowano bez szyfrowania (QOC_ENCRYPTION)");
+#endif
 }
 
 void compress(Options o) {
@@ -187,7 +275,8 @@ void compress(Options o) {
     } else {
         data = readFile(input);
     }
-    const qoc::Bytes packed = qoc::encode(data, o.settings);
+    qoc::Bytes packed = qoc::encode(data, o.settings);
+    if (o.encrypt) packed = lockWithPassword(packed, o.settings.threads);
     std::print("{} -> {} bajtów ({:.2f}%)", data.size(), packed.size(),
                100.0 * static_cast<double>(packed.size()) / static_cast<double>(std::max<std::size_t>(data.size(), 1)));
     if (o.partSize > 0) std::print(", paczek: {}", writeParts(output, packed, o.partSize));
@@ -196,7 +285,7 @@ void compress(Options o) {
 }
 
 void decompress(const Options& o) {
-    const qoc::Bytes packed = readParts(toPath(o.input));
+    const qoc::Bytes packed = readArchive(toPath(o.input), o.settings.threads);
     const auto file = qoc::orFail(qoc::open(packed));
     if (file.archive) {
         std::println("wypakowano plików: {}", qoc::extract(file, toPath(o.output), o.wanted, o.settings.threads));
@@ -207,7 +296,7 @@ void decompress(const Options& o) {
 }
 
 void list(const Options& o) {
-    const qoc::Bytes packed = readParts(toPath(o.input));
+    const qoc::Bytes packed = readArchive(toPath(o.input), o.settings.threads);
     const auto file = qoc::orFail(qoc::open(packed));
     if (!file.archive) {
         std::println("jeden plik, {} bajtów po rozpakowaniu", file.size);

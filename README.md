@@ -16,6 +16,8 @@ Program powstaje jako `build/release/src/qoc`. Wersję do debugowania daje prese
 
 Gdy `clang++` w systemie jest starszy niż 19, podaj nazwę nowszego: `cmake --preset release -DCMAKE_CXX_COMPILER=clang++-19`.
 
+Pierwsza konfiguracja pobiera z internetu bibliotekę Monocypher do szyfrowania. Bez internetu dodaj `-DQOC_ENCRYPTION=OFF`.
+
 Działa też GCC 14: `cmake -B build/gcc -DCMAKE_CXX_COMPILER=g++-14`. Sprawdzone na Linuksie, w Windows jeszcze nie.
 
 ## Użycie
@@ -36,11 +38,24 @@ Tryby od najszybszego: `fast`, `high`, `max`, `ultra`. Wszystkie opcje: `qoc --h
 | `src/include/qoc/qoc.hpp` | format i rozpakowanie, czytaj od tego |
 | `src/include/qoc/qoc_encode.hpp` | pakowanie |
 | `src/include/qoc/qoc_archive.hpp` | foldery |
+| `src/include/qoc/qoc_crypt.hpp` | szyfrowanie hasłem |
 | `src/include/qoc/rans.hpp` | skracanie bajtów, z dokładnym opisem |
 | `src/include/qoc/bytes.hpp` | czytanie i pisanie liczb, suma kontrolna |
 | `src/src/main.cpp` | program `qoc` |
 | `tests/test.cpp` | testy; `qoc_test 30000` robi więcej losowych prób |
 | `docs/` | specyfikacja po polsku i angielsku, logo |
+
+## Szyfrowanie hasłem
+
+    qoc compress zdjecia zdjecia.qoc -r -P
+
+Program sam pyta o hasło, także przy `decompress` i `list`. Ze skryptu można je podać na wejściu: `echo hasło | qoc ...`. Zaszyfrowane jest wszystko, także nazwy plików. Widać tylko, że to plik QOC, i jego wielkość.
+
+Klucz powstaje z hasła przez Argon2id (256 MiB pamięci, 3 przebiegi), a dane szyfruje XChaCha20-Poly1305. Oba bierzemy z biblioteki Monocypher. Zmieniony lub urwany plik zostanie odrzucony.
+
+- **Zapomnianego hasła nie da się odzyskać.**
+- Bezpieczeństwo zależy od hasła. Najlepsze jest kilka losowych słów.
+- Wielkość archiwum zdradza, jak dobrze dane się spakowały. Nie pakuj razem swoich tajemnic i danych, które może podsunąć ktoś obcy.
 
 ## We własnym programie
 

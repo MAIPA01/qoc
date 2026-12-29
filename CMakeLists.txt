@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(qoc LANGUAGES CXX)
+project(qoc LANGUAGES C CXX)
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 14)
     message(FATAL_ERROR "Potrzebny jest GCC 14 lub nowszy (masz ${CMAKE_CXX_COMPILER_VERSION}).")
@@ -13,6 +13,8 @@ endif()
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release)
 endif()
+
+option(QOC_ENCRYPTION "Szyfrowanie hasłem (pobiera bibliotekę Monocypher)" ON)
 
 enable_testing()
 add_subdirectory(src)

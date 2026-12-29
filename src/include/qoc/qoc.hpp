@@ -286,6 +286,15 @@ inline void undoFilter(std::span<Byte> data, const ChunkSettings& c) {
     if (c.filter == Filter::Wave) waveFilter(data, c.step, c.phase, false);
 }
 
+// Plik zaszyfrowany hasłem ma flagi równe 4 i własny nagłówek. Opis i szyfrowanie są w qoc_crypt.hpp.
+constexpr size_t encryptedFlag = 4, encryptedHeaderSize = 36;
+constexpr std::uint64_t encryptedSize(std::uint64_t inside) {  // `inside`: wielkość pliku w środku
+    return encryptedHeaderSize + inside + 16 * ((inside >> 20) + (inside % (1 << 20) != 0));
+}
+inline bool isEncrypted(View in) {
+    return in.size() >= encryptedHeaderSize && std::equal(magic.begin(), magic.end(), in.begin()) && in[magic.size()] == encryptedFlag;
+}
+
 // Czy dane zaczynają się jak plik QOC: znaki "qoc" i flagi, z których używamy tylko dwóch bitów?
 inline bool hasHeader(View in) {
     return in.size() >= headerSize && std::equal(magic.begin(), magic.end(), in.begin()) && in[magic.size()] <= 3;
@@ -294,6 +303,8 @@ inline bool hasHeader(View in) {
 // Czy to cały plik QOC, czy tylko jego początek? Pliki innego rodzaju uznaje za całe.
 inline bool isWhole(View in) {
     const size_t start = std::min(in.size(), magic.size());
+    if (start == magic.size() && in.size() > start && std::equal(magic.begin(), magic.end(), in.begin()) && in[start] == encryptedFlag)
+        return isEncrypted(in) && in.size() >= encryptedSize(Reader(in.subspan(4)).number(8));
     if (in.size() >= headerSize ? !hasHeader(in) : !std::equal(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(start), magic.begin())) return true;
     Reader reader(in);
     reader.take(magic.size() + 1);
@@ -325,6 +336,7 @@ struct File {
 
 inline std::expected<File, std::string_view> open(View in) {
     if (in.size() < headerSize || !std::equal(magic.begin(), magic.end(), in.begin())) return std::unexpected("to nie jest plik QOC");
+    if (in[magic.size()] == encryptedFlag) return std::unexpected("plik jest zaszyfrowany hasłem");
     if (!hasHeader(in)) return std::unexpected("plik zrobiła inna wersja QOC albo jest uszkodzony (flagi)");
 
     Reader reader(in.subspan(magic.size()));
