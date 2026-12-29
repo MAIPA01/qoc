@@ -87,7 +87,7 @@ Walking down the tree compares the current data with places that are more and mo
 
 ### 4. Choose the blocks
 
-`fast` and `high` are greedy: at each position they take the block that saves the most bytes. A block that interrupts DATA must save one more byte, because DATA has to start again afterwards.
+`fast` and `high` are greedy: at each position they take the block that saves the most bytes. A block that interrupts DATA must save one more byte, because DATA has to start again afterwards. `high` also looks one unit ahead: if a better block starts there, one more unit goes to DATA and the better block is taken. This is skipped for units of 3 bytes or more and for copies with a remembered distance.
 
 `max` and `ultra` look for the cheapest sequence of blocks, like the shortest route on a map. Positions are cities, blocks are roads, and the length of a road is its cost in bits:
 

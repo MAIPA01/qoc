@@ -472,10 +472,10 @@ void planGreedy(View in, size_t anyUnit, size_t diffStep, bool strong, BlockWrit
                && countEqual(pos + n, 1, 2) < 2) ++n;  // powtórzenia zostaw dla COPY
         return n;
     };
-    auto findBlock = [&](size_t pos) {
+    // Najlepszy blok od `pos` i ile bajtów oszczędza. `insideData`: czy przerwie zaczęty DATA?
+    auto findBlock = [&](size_t pos, bool insideData) {
         Block best;
         std::ptrdiff_t bestSaved = 0;
-        const bool insideData = out.pendingData() > 0;
         auto offer = [&](Tag tag, size_t count, size_t cost, size_t distance = 0) {
             // Przerwany DATA trzeba potem zacząć od nowa, a to kosztuje bajt.
             const auto saved = static_cast<std::ptrdiff_t>(count * unit) - static_cast<std::ptrdiff_t>(cost + insideData);
@@ -484,12 +484,12 @@ void planGreedy(View in, size_t anyUnit, size_t diffStep, bool strong, BlockWrit
         if (pos > 0) {
             const size_t n = countEqual(pos, 1, maxCount);
             offer(Copy, n, 1 + (out.lastDistance() != 1 && out.secondDistance() != 1) + (n >= 32), 1);
-            if (n >= 20) return best;  // tak dobre, że nie szukamy dalej
+            if (n >= 20) return std::pair(best, bestSaved);  // tak dobre, że nie szukamy dalej
         }
         if (pos >= out.lastDistance()) {
             const size_t n = countEqual(pos, out.lastDistance(), maxCount);
             offer(Copy, n, 1 + (n >= 32), out.lastDistance());
-            if (!strong && bestSaved >= 6) return best;
+            if (!strong && bestSaved >= 6) return std::pair(best, bestSaved);
         }
         if (pos >= out.secondDistance()) {
             const size_t n = countEqual(pos, out.secondDistance(), maxCount);
@@ -511,11 +511,23 @@ void planGreedy(View in, size_t anyUnit, size_t diffStep, bool strong, BlockWrit
             offer(Diff, n, 1 + (n >= 16) + (n * unit + 1) / 2, step);
             if (diffStep == 1) break;
         }
-        return best;
+        return std::pair(best, bestSaved);
     };
 
+    constexpr size_t longEnough = 32;  // przy tylu bajtach nie sprawdzamy, czy dalej jest lepiej
     while (out.position() < total) {
-        const Block best = findBlock(out.position());
+        auto [best, saved] = findBlock(out.position(), out.pendingData() > 0);
+        // Tryb high patrzy krok dalej: może o jednostkę dalej zaczyna się lepszy blok?
+        // Nie opłaca się to przy dużych jednostkach, bo pominięta musi trafić do DATA,
+        // ani gdy mamy tanią kopię z zapamiętaną odległością.
+        const bool cheap = best.tag == Copy && (best.distance == out.lastDistance() || best.distance == out.secondDistance());
+        if (strong && unit < 3 && !cheap && best.count > 0 && best.count * unit < longEnough && out.position() + 1 < total) {
+            const auto [next, nextSaved] = findBlock(out.position() + 1, true);
+            if (nextSaved > saved) {
+                out.skip(1);
+                best = next;
+            }
+        }
         if (best.count > 0) out.write(best);
         // Gdy długo nic nie pasuje, idź coraz większymi krokami.
         else if (strong) out.skip(1);
