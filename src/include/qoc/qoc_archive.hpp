@@ -83,6 +83,11 @@ struct Entry {
     bool isFolder() const { return path.ends_with('/'); }
 };
 
+// Treść każdego pliku zaczyna się od pozycji podzielnej przez 24, a luki wypełniają zera. Dzięki temu
+// piksele (3 albo 4 bajty) i próbki dźwięku leżą w każdym pliku tak samo i lepiej się pakują.
+constexpr std::uint64_t fileAlign = 24;
+constexpr std::uint64_t aligned(std::uint64_t position) { return (position + fileAlign - 1) / fileAlign * fileAlign; }
+
 // Zamienia folder na dane do spakowania. `leaveOut` mówi, których plików nie brać.
 // Dowiązań i plików specjalnych nie pakuje, tylko liczy je w `skipped`.
 Bytes packFolder(const fs::path& folder, auto&& leaveOut, size_t& skipped) {
@@ -106,7 +111,7 @@ Bytes packFolder(const fs::path& folder, auto&& leaveOut, size_t& skipped) {
     });
 
     std::uint64_t listSize = 12, contentSize = 0;
-    for (const Entry& entry : entries) listSize += 18 + entry.path.size(), contentSize += entry.size;
+    for (const Entry& entry : entries) listSize += 18 + entry.path.size(), contentSize += entry.size + fileAlign;
     Bytes data;
     data.reserve(listSize + contentSize);
     put(data, listSize, 8);
@@ -119,6 +124,7 @@ Bytes packFolder(const fs::path& folder, auto&& leaveOut, size_t& skipped) {
     }
     for (const Entry& entry : entries) {
         if (entry.isFolder()) continue;
+        data.resize(aligned(data.size()));
         const Bytes content = readFile(root / toPath(std::string_view(entry.path).substr(top.size())));
         if (content.size() != entry.size) fail("plik zmienił się w trakcie pakowania: " + entry.path);
         append(data, content);
@@ -145,8 +151,9 @@ inline std::vector<Entry> readList(const File& file, unsigned threads = 0) {
         entry.time = static_cast<std::int64_t>(reader.number(8));
         const View path = reader.take(reader.number(2));
         entry.path.assign(path.begin(), path.end());
+        if (!entry.isFolder()) start = aligned(start);
         entry.start = start;
-        if (reader.failed || entry.path.empty() || entry.size > file.size - start || (entry.isFolder() && entry.size > 0))
+        if (reader.failed || entry.path.empty() || start > file.size || entry.size > file.size - start || (entry.isFolder() && entry.size > 0))
             fail("archiwum jest uszkodzone (lista plików)");
         start += entry.size;
         entries.push_back(std::move(entry));

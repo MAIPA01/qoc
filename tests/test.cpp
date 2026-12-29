@@ -116,7 +116,7 @@ void testLinked() {
     for (const size_t chunk : {3000, 65536, 100000})
         for (const auto level : {qoc::Level::High, qoc::Level::Max})
             for (const size_t unit : {1, 3, 200})
-                for (int filter = -1; filter < 3; ++filter)
+                for (int filter = -1; filter < 6; ++filter)
                     for (const unsigned threads : {1u, 7u}) {
                         qoc::Settings s;
                         s.chunk = chunk;
@@ -136,12 +136,34 @@ void testLinked() {
     std::println("łańcuchy chunków OK");
 }
 
+// Każdy filtr musi dać się cofnąć, także na danych pełnych bajtów, które wyglądają jak rozkazy procesora.
+void testFilters() {
+    std::mt19937 rng(5);
+    const qoc::Byte codes[] = {0xE8, 0xE9, 0x0F, 0x80, 0x8F, 0x48, 0x4F, 0x8B, 0x8D, 0x05, 0x3D, 0x00, 0xFF, 0x01};
+    for (int k = 0; k < 20000; ++k) {
+        qoc::Bytes data(rng() % 70);
+        for (auto& b : data) b = codes[rng() % std::size(codes)];
+        const size_t unit = 3 + rng() % 2;
+        const qoc::ChunkSettings all[] = {{1, qoc::Filter::X86}, {1, qoc::Filter::Delta, 1 + rng() % 9}, {unit, qoc::Filter::Color, 1, rng() % unit},
+                                          {unit, qoc::Filter::ColorAbove, 1 + rng() % 9, rng() % unit}, {2, qoc::Filter::Wave, 2 + 2 * (rng() % 3), rng() % 2}};
+        for (const auto& c : all) {
+            qoc::Bytes room;
+            const qoc::View changed = qoc::filterChunk(data, c, room);
+            qoc::Bytes back(changed.begin(), changed.end());
+            qoc::undoFilter(back, c);
+            expect(back == data, "filtr nie wrócił do tych samych danych");
+        }
+    }
+    std::println("filtry OK");
+}
+
 // Liczba losowych prób: qoc_test 30000. Bez niej 2000.
 int main(int argc, char** argv) {
     const int attempts = argc > 1 ? std::stoi(argv[1]) : 2000;
     testFolders();
     testEnding();
     testLinked();
+    testFilters();
     std::mt19937 rng(1);
     auto r = [&](size_t n) { return static_cast<size_t>(rng() % n); };
     size_t accepted = 0, rejected = 0, damagedButAccepted = 0;
@@ -150,14 +172,14 @@ int main(int argc, char** argv) {
         qoc::Settings s;
         s.unit = r(3) ? unit : 1;
         s.forceUnit = r(2) == 1;
-        if (r(2)) s.filter = static_cast<qoc::Filter>(r(3));
+        if (r(2)) s.filter = static_cast<qoc::Filter>(r(6));
         s.chunk = chunks[r(4)];
         s.rans = r(2) == 1;
         s.level = static_cast<qoc::Level>(r(4));
         s.threads = static_cast<unsigned>(1 + r(3));
         auto packed = qoc::encode(b, s);
         const auto back = qoc::decode(packed, 1 + rng() % 3);
-        const size_t limit = qoc::headerSize + b.size() + 16 * (b.size() / s.chunk + 1);
+        const size_t limit = qoc::headerSize + b.size() + 16 * (b.size() / (s.chunk - 24) + 1);
         if (!back || *back != b || packed.size() > limit) { std::println("BLAD: rozmiar {}, jednostka {}, rans {}", b.size(), unit, s.rans); std::exit(1); }
         return packed;
     };

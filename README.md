@@ -66,9 +66,10 @@ The data is cut into pieces of 1 MB (2 MB in `fast` and `high`). For each piece 
 2. Pack the sample in `fast` mode with units of 1, 2, 3, 4 and 8 bytes.
 3. Look for a step: test distances of up to 8192 units and count how often a unit differs only slightly from the one that far back. In an image this finds the pixel above.
 4. Try the step, the x86 filter and the delta filter. The delta stride is the distance of 1 to 64 bytes with the smallest average difference; the step found above is tried as well.
-5. If the best results are close, compare up to 3 of them again on a larger sample: 8 slices of 32 KB (16 KB in `fast`).
+5. If the best unit is 3 or 4 bytes, the data may be pixels: try subtracting green from the two other colors, and then also the pixel above. If delta with an even stride wins, the data may be sound: try the wave filter, which predicts each 16-bit sample from the two before it.
+6. If the best results are close, compare up to 3 of them again on a larger sample: 8 slices of 32 KB (16 KB in `fast`).
 
-Anything other than the default unit without a filter must win by at least 3%, because samples can mislead.
+Anything other than the default unit without a filter must win by at least 3%, because samples can mislead. The x86 filter needs 11%: it breaks long repeats between similar programs, and a sample cannot show that.
 
 ### 2. Split into chunks
 
@@ -81,7 +82,7 @@ Except in `fast`, chunks are linked: a chunk may copy from the chunks before it,
 | Mode | How it searches |
 |---|---|
 | `fast` | one hash table that remembers the last place with the same first bytes; takes growing steps when nothing matches |
-| `high` | tables for the first 3, 4 and 8 bytes, plus links to up to 8 older places; also takes growing steps, but later than `fast` |
+| `high` | tables for the first 3, 4 and 8 bytes, plus links to up to 16 older places; also takes growing steps, but later than `fast` |
 | `max` | a binary tree sorted by content, up to 10 steps deep |
 | `ultra` | the same tree, up to 24 steps deep |
 
@@ -107,3 +108,39 @@ A copy of 64 units or more is taken at once without trying shorter ones. Positio
 With `-r` the parts of the blocks go to separate streams, and each stream is packed with rANS in portions of 65536 bytes. The exact layout is in the specification, and `rans.hpp` explains how rANS works. If a chunk does not get smaller, it is stored unchanged.
 
 New units go to one stream or to 16, chosen by the same byte of the previous unit. Neighbouring pixels and sound samples are similar, so each of the 16 streams holds bytes close to each other. The encoder estimates both sizes and picks the smaller one; small chunks usually keep one stream, because every stream needs its own table.
+
+### Where the time goes
+
+Share of the packing time, measured on a folder with Python code, libraries and fonts (matplotlib, 24 MB) with `-r` on one thread:
+
+| Step | `fast` | `high` | `max` | `ultra` |
+|---|---|---|---|---|
+| Choose the settings | 24% | 14% | 11% | 7% |
+| Find repeats and choose the blocks | 55% | 70% | 84% | 89% |
+| of which: walking down the tree | – | – | 52% | 53% |
+| Find distant repeats | – | 7% | 2% | 2% |
+| rANS | 14% | 5% | 2% | 1% |
+| Everything else | 7% | 4% | 2% | 1% |
+
+### What makes the file small
+
+How many percentage points the packed size grows in `high` with `-r` when one element is switched off:
+
+| Element | Code | Program | Photos | Music (WAV) | Raw video | Folder |
+|---|---|---|---|---|---|---|
+| Size with everything | 19.8% | 34.9% | 50.8% | 44.8% | 21.0% | 30.2% |
+| rANS | +4.4 | +7.9 | +14.2 | +13.6 | +4.9 | +5.6 |
+| Filters | 0 | +5.7 | +4.6 | +32.5 | 0 | 0 |
+| Linked chunks | +0.5 | +0.3 | 0 | 0 | +8.4 | +1.6 |
+| 16 streams for new units | +0.1 | +1.0 | +3.4 | +2.9 | +0.8 | +0.3 |
+| DIFF | 0 | 0 | +3.1 | +0.8 | +0.8 | 0 |
+| COPY2 | +0.1 | +0.4 | 0 | 0 | +0.3 | +0.4 |
+
+### What the packed file consists of
+
+| Part | Code | Program | Photos | Music (WAV) | Raw video | Folder |
+|---|---|---|---|---|---|---|
+| First bytes of blocks, lengths | 31% | 22% | 5% | 5% | 19% | 22% |
+| Distances | 57% | 27% | 0% | 33% | 7% | 28% |
+| Differences (DIFF) | 0% | 0% | 61% | 16% | 58% | 1% |
+| New bytes (DATA) | 12% | 50% | 34% | 46% | 16% | 49% |

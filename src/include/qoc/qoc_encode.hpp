@@ -144,7 +144,7 @@ public:
     }
 
 private:
-    static constexpr int searchDepth = 8;
+    static constexpr int searchDepth = 16;
     static constexpr size_t ring = 1 << 16;  // tyle ostatnich miejsc pamięta tryb mocny
 
     void add(size_t pos) {
@@ -591,7 +591,7 @@ void planGreedy(Segment segment, size_t anyUnit, size_t diffStep, bool strong, B
             if (data[next * unit] != data[(next - distance) * unit]) return true;
             const size_t n = countEqual(pos, distance, maxCount);
             offer(Copy, n, 1 + distanceBytes(distance) + (n >= 32), distance);
-            return n * unit < goodEnough;  // czy szukać dalej
+            return n < maxCount;  // czy szukać dalej
         });
         for (const size_t step : {size_t{1}, diffStep}) {
             if (pos < step || bestSaved >= 6) break;
@@ -817,7 +817,10 @@ inline View filterChunk(View in, const ChunkSettings& c, Bytes& room) {
         room = deltaForward(in, c.step);
     } else {
         room = Bytes(in.begin(), in.end());
-        x86Filter(room, true);
+        if (c.filter == Filter::X86) x86Filter(room, true);
+        if (c.filter == Filter::Color || c.filter == Filter::ColorAbove) colorFilter(room, c.unit, c.phase, true);
+        if (c.filter == Filter::ColorAbove) aboveFilter(room, c.step * c.unit, true);
+        if (c.filter == Filter::Wave) waveFilter(room, c.step, c.phase, true);
     }
     return room;
 }
@@ -826,7 +829,8 @@ inline View filterChunk(View in, const ChunkSettings& c, Bytes& room) {
 template <size_t Fixed>
 void packSegment(const Segment& segment, const Settings& s, const ChunkSettings& c, auto&& use) {
     const View in = segment.data;
-    const size_t diffStep = c.filter == Filter::Delta ? 1 : c.step;  // delta już użyła kroku
+    const bool usedStep = c.filter == Filter::Delta || c.filter == Filter::ColorAbove || c.filter == Filter::Wave;
+    const size_t diffStep = usedStep ? 1 : c.step;  // te filtry już użyły kroku
 
     const bool route = s.level >= Level::Max;  // szukać najtańszej trasy?
     BlockWriter<Fixed> greedy(in, c.unit, s.rans);
@@ -921,9 +925,12 @@ inline Choice chooseSettings(View in, Settings s) {
         bool preferred;
     };
     std::vector<Candidate> candidates;
+    // Zmiana musi dać wyraźny zysk: ok. 3%, a filtr x86 ok. 11%. W zamian psuje on powtórzenia między
+    // podobnymi programami, a tego próbka nie pokaże.
+    auto margin = [](const ChunkSettings& c) { return c.filter == Filter::X86 ? 9u : 32u; };
     auto measure = [&](View data, const ChunkSettings& c, bool preferred) {
         const size_t size = encodeBlocks(data, s, c).content.size();
-        return preferred ? size : size + size / 32;  // zmiana musi dać co najmniej 3%
+        return preferred ? size : size + size / margin(c);
     };
     auto attempt = [&](ChunkSettings c, bool preferred = true) { candidates.push_back({measure(sample, c, preferred), c, preferred}); };
 
@@ -933,7 +940,7 @@ inline Choice chooseSettings(View in, Settings s) {
             if (unit != s.unit) attempt({unit}, false);
 
     const size_t unit = std::ranges::min_element(candidates, {}, &Candidate::size)->settings.unit, step = findStep(in, unit);
-    auto allowed = [&](Filter filter) { return s.filter ? *s.filter == filter : filter != Filter::Delta || !s.forceUnit; };
+    auto allowed = [&](Filter filter) { return s.filter ? *s.filter == filter : filter == Filter::None || filter == Filter::X86 || !s.forceUnit; };
     if (!allowed(Filter::None)) candidates.clear();  // wymuszony filtr: dotychczasowe próby się nie liczą
     const bool forced = s.filter.has_value();
     if (allowed(Filter::None) && step > 1) attempt({unit, Filter::None, step});
@@ -942,6 +949,27 @@ inline Choice chooseSettings(View in, Settings s) {
     if (allowed(Filter::Delta)) {
         attempt({1, Filter::Delta, findStride(sample)}, forced);
         if (step > 1 && step * unit < 65536) attempt({1, Filter::Delta, step * unit}, forced);
+    }
+
+    // Obrazy: gdy najlepsza jest jednostka 3 albo 4, spróbuj odjąć zieleń, a potem jeszcze piksel wyżej.
+    const bool pixels = unit == 3 || unit == 4;
+    if ((pixels || forced) && (allowed(Filter::Color) || allowed(Filter::ColorAbove))) {
+        const size_t pixel = pixels ? unit : 3;
+        std::vector<Candidate> colors;
+        for (size_t green = 0; green < pixel; ++green) {
+            const ChunkSettings c{pixel, Filter::Color, pixels ? step : 1, green};
+            colors.push_back({measure(sample, c, forced), c, forced});
+        }
+        const Candidate color = *std::ranges::min_element(colors, {}, &Candidate::size);
+        if (allowed(Filter::Color)) candidates.push_back(color);
+        if (allowed(Filter::ColorAbove) && (step > 1 || forced)) attempt({pixel, Filter::ColorAbove, step, color.settings.phase}, forced);
+    }
+    // Dźwięk: gdy pomaga delta z parzystym odstępem, spróbuj dokładniejszego filtra fali.
+    if (allowed(Filter::Wave)) {
+        const size_t stride = findStride(sample);
+        if (forced || (std::ranges::min_element(candidates, {}, &Candidate::size)->settings.filter == Filter::Delta && stride % 2 == 0 && stride <= 16))
+            for (const size_t phase : {0, 1})
+                for (const size_t waveUnit : {2, 4}) attempt({waveUnit, Filter::Wave, stride % 2 ? 2 : stride, phase}, forced);
     }
 
     std::ranges::stable_sort(candidates, {}, &Candidate::size);
@@ -953,7 +981,7 @@ inline Choice chooseSettings(View in, Settings s) {
     const Bytes large = largeSample(in, s.unit, level);
     for (Candidate& c : candidates) c.size = measure(large, c.settings, c.preferred);
     const Candidate& best = *std::ranges::min_element(candidates, {}, &Candidate::size);
-    return {best.settings, best.preferred ? best.size : best.size * 32 / 33};
+    return {best.settings, best.preferred ? best.size : best.size * margin(best.settings) / (margin(best.settings) + 1)};
 }
 
 // Fragment danych, który trafi do jednego chunka.
@@ -968,7 +996,8 @@ struct Piece {
 // są dla niego prawie tak samo dobre. Nowy chunk nie widzi wcześniejszych powtórzeń,
 // więc opłaca się dopiero przy wyraźnym zysku.
 inline std::vector<Piece> splitIntoChunks(View in, const Settings& s) {
-    const size_t pieceSize = std::min<size_t>(s.chunk, s.level <= Level::High ? 2u << 20 : 1u << 20);
+    constexpr size_t together = 24;  // granice wypadają co 24 bajty, żeby nie rozciąć piksela ani próbki dźwięku
+    const size_t pieceSize = std::min<size_t>(s.chunk, s.level <= Level::High ? 2u << 20 : 1u << 20) / together * together;
     std::vector<Piece> pieces((in.size() + pieceSize - 1) / pieceSize);
     auto dataOf = [&](const Piece& piece) { return in.subspan(piece.start, piece.size); };
 
@@ -1002,9 +1031,10 @@ inline std::vector<Piece> splitIntoChunks(View in, const Settings& s) {
     // Za duży obszar dzielimy na równe części, żeby wątki miały po tyle samo pracy.
     std::vector<Piece> chunks;
     for (const Piece& area : areas) {
-        const size_t parts = (area.size + s.chunk - 1) / s.chunk;
+        const size_t parts = area.size <= s.chunk ? 1 : (area.size - 1) / (s.chunk - together) + 1;
         for (size_t i = 0; i < parts; ++i) {
-            const size_t from = area.size * i / parts, to = area.size * (i + 1) / parts;
+            const size_t from = area.size * i / parts / together * together;
+            const size_t to = i + 1 == parts ? area.size : area.size * (i + 1) / parts / together * together;
             chunks.push_back({area.start + from, to - from, area.settings});
         }
     }
@@ -1020,7 +1050,7 @@ inline Bytes finishChunk(View in, View filtered, const ChunkSettings& c, bool li
     put(out, in.size(), 4);
     put(out, checksum(in), 4);
     put(out, c.unit, 1);
-    put(out, static_cast<size_t>(c.filter) | packed.splitFresh << 4 | linked << 5, 1);
+    put(out, static_cast<size_t>(c.filter) | packed.splitFresh << 4 | linked << 5 | c.phase << 6, 1);
     put(out, c.step, 2);
     append(out, packed.content);
     return out;

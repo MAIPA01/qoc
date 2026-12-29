@@ -8,7 +8,8 @@
 //   się tam, gdzie zmienia się rodzaj danych. Chunk ma własny nagłówek (16 bajtów):
 //     size   ile danych jest w chunku
 //     unit   wielkość jednostki, czyli po ile bajtów liczymy (1..255)
-//     filter przekształcenie danych przed pakowaniem: brak, x86 (programy), delta (tabele)
+//     filter przekształcenie danych przed pakowaniem: brak, x86 (programy), delta (tabele),
+//            kolor (obrazy), kolor i piksel wyżej (obrazy), fala (dźwięk)
 //     step   krok: jak daleko wstecz leży podobna jednostka, np. szerokość obrazka
 //   Jeśli zawartość ma tyle samo bajtów co dane, to są to dane bez zmian.
 //
@@ -75,37 +76,80 @@ constexpr size_t maxCount = 287;      // COPY, COPY2: 32 + extra
 constexpr size_t maxDiffCount = 271;  // DIFF: 16 + extra
 constexpr size_t maxDistance = 1u << 24;
 
-enum class Filter : Byte { None, X86, Delta };
+enum class Filter : Byte { None, X86, Delta, Color, ColorAbove, Wave };
 
 // Ustawienia jednego chunka, zapisane w jego nagłówku.
 struct ChunkSettings {
     size_t unit = 1;
     Filter filter = Filter::None;
     size_t step = 1;  // w jednostkach; przy filtrze delta jednostka to zawsze 1 bajt
+    size_t phase = 0;  // Color: który bajt jednostki to zieleń; Wave: od którego bajtu zaczynają się próbki
     bool splitFresh = false;  // nowe jednostki w 16 ciągach, patrz kindOf
     bool linked = false;      // może kopiować z wcześniejszych chunków
     bool operator==(const ChunkSettings&) const = default;
 };
 
-// Filtr x86. W programach rozkazy skoku E8 i E9 podają odległość do celu, więc skoki
-// z różnych miejsc do tej samej funkcji mają różne liczby. Po dodaniu pozycji wszystkie
+// Filtr x86. W programach skoki i odwołania do danych podają odległość do celu, więc te
+// z różnych miejsc do tego samego celu mają różne liczby. Po dodaniu pozycji wszystkie
 // podają to samo miejsce i COPY może je skopiować. Inne dane filtr prawie zawsze omija,
 // bo zmienia tylko liczby, których najstarszy bajt to 00 albo FF.
+//
+// Ile bajtów rozkazu stoi przed odległością? 0: to nie jest taki rozkaz.
+inline size_t x86Opcode(const Byte* code) {
+    if ((code[0] & 0xFE) == 0xE8) return 1;                         // E8 i E9: wywołanie i skok
+    if (code[0] == 0x0F && (code[1] & 0xF0) == 0x80) return 2;      // 0F 80 do 0F 8F: skok z warunkiem
+    if ((code[0] & 0xF8) == 0x48 && (code[2] & 0xC7) == 0x05)       // 48 do 4F: rozkaz na danych pod adresem
+        for (const Byte known : {0x8B, 0x8D, 0x89, 0x3B, 0x03})     // mov, lea, mov, cmp, add
+            if (code[1] == known) return 3;
+    return 0;
+}
 inline void x86Filter(std::span<Byte> data, bool forward) {
-    for (size_t i = 0; i + 5 <= data.size();) {
-        if ((data[i] & 0xFE) != 0xE8) {
+    for (size_t i = 0; i + 7 <= data.size();) {
+        const size_t before = x86Opcode(&data[i]);
+        if (before == 0) {
             ++i;
             continue;
         }
-        const auto jump = load<std::uint32_t>(&data[i + 1]);
+        i += before;
+        const auto jump = load<std::uint32_t>(&data[i]);
         if (jump >> 24 == 0x00 || jump >> 24 == 0xFF) {
             const auto position = static_cast<std::uint32_t>(i);
             auto changed = (forward ? jump + position : jump - position) & 0x01FFFFFF;
             if (changed >> 24) changed |= 0xFF000000;
-            for (int b = 0; b < 4; ++b) data[i + 1 + b] = static_cast<Byte>(changed >> (8 * b));
+            for (int b = 0; b < 4; ++b) data[i + b] = static_cast<Byte>(changed >> (8 * b));
         }
-        i += 5;
+        i += 4;  // zawsze, żeby w obie strony trafiać w te same miejsca
     }
+}
+
+// Filtr koloru. W pikselach RGB i RGBA czerwony, zielony i niebieski zmieniają się razem, więc
+// po odjęciu zieleni od sąsiednich dwóch bajtów zostają małe liczby. Przezroczystości nie rusza.
+inline void colorFilter(std::span<Byte> data, size_t unit, size_t green, bool forward) {
+    for (size_t i = 0; i + unit <= data.size(); i += unit)
+        for (const size_t other : {(green + 1) % unit, (green + unit - 1) % unit}) data[i + other] += static_cast<Byte>(forward ? -data[i + green] : data[i + green]);
+}
+
+// Od każdego bajtu odejmuje bajt sprzed `distance` bajtów: w obrazie to piksel wyżej.
+inline void aboveFilter(std::span<Byte> data, size_t distance, bool forward) {
+    if (forward) for (size_t i = data.size(); i-- > distance;) data[i] -= data[i - distance];
+    else for (size_t i = distance; i < data.size(); ++i) data[i] += data[i - distance];
+}
+
+// Filtr fali, dla dźwięku z próbkami po 16 bitów. Zgaduje, że dźwięk zmieni się tak samo jak ostatnio:
+// próbka = 2 * poprzednia - jeszcze wcześniejsza, i zostawia tylko pomyłkę. `step` to odległość
+// w bajtach do poprzedniej próbki tego samego kanału: 2 dla mono, 4 dla stereo.
+inline void waveFilter(std::span<Byte> data, size_t step, size_t phase, bool forward) {
+    auto read = [&](size_t i) { return static_cast<unsigned>(data[i] | data[i + 1] << 8); };
+    auto change = [&](size_t i) {
+        const unsigned guess = i >= phase + 2 * step ? 2 * read(i - step) - read(i - 2 * step) : i >= phase + step ? read(i - step) : 0;
+        const unsigned sample = forward ? read(i) - guess : read(i) + guess;
+        data[i] = static_cast<Byte>(sample);
+        data[i + 1] = static_cast<Byte>(sample >> 8);
+    };
+    if (data.size() < phase + 2) return;
+    const size_t samples = (data.size() - phase) / 2;
+    if (forward) for (size_t k = samples; k-- > 0;) change(phase + 2 * k);
+    else for (size_t k = 0; k < samples; ++k) change(phase + 2 * k);
 }
 
 // Filtr delta. Dla tabel, dźwięku i innych danych, w których co `step` bajtów powtarza się
@@ -237,6 +281,9 @@ inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, bo
 inline void undoFilter(std::span<Byte> data, const ChunkSettings& c) {
     if (c.filter == Filter::X86) x86Filter(data, false);
     if (c.filter == Filter::Delta) deltaInverse(data, c.step);
+    if (c.filter == Filter::ColorAbove) aboveFilter(data, c.step * c.unit, false);
+    if (c.filter == Filter::Color || c.filter == Filter::ColorAbove) colorFilter(data, c.unit, c.phase, false);
+    if (c.filter == Filter::Wave) waveFilter(data, c.step, c.phase, false);
 }
 
 // Czy dane zaczynają się jak plik QOC: znaki "qoc" i flagi, z których używamy tylko dwóch bitów?
@@ -297,8 +344,11 @@ inline std::expected<File, std::string_view> open(View in) {
         c.filter = static_cast<Filter>(filter);
         c.splitFresh = filterByte & 16;
         c.linked = filterByte & 32;
+        c.phase = filterByte >> 6;
         c.step = reader.number(2);
-        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 2 || filterByte > 63 || (c.splitFresh && !file.rans) || (c.linked && file.chunks.empty()) || c.step == 0) return std::unexpected("plik jest uszkodzony (nagłówek chunka)");
+        const bool color = c.filter == Filter::Color || c.filter == Filter::ColorAbove, wave = c.filter == Filter::Wave;
+        const bool phaseOk = color ? (c.unit == 3 || c.unit == 4) && c.phase < c.unit : wave ? c.phase < 2 && c.step % 2 == 0 : c.phase == 0;
+        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 5 || !phaseOk || (c.splitFresh && !file.rans) || (c.linked && file.chunks.empty()) || c.step == 0) return std::unexpected("plik jest uszkodzony (nagłówek chunka)");
         file.chunks.push_back({start, chunkSize, sum, c, reader.take(bytes)});
         start += chunkSize;
     }

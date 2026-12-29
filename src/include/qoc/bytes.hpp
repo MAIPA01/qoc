@@ -5,6 +5,7 @@
 // niezależnie od procesora, dlatego liczby zapisujemy i czytamy tylko funkcjami stąd.
 
 #pragma once
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -49,15 +50,25 @@ inline void prefetch([[maybe_unused]] const void* p) {
 // Suma kontrolna: 4 bajty, które prawie na pewno wyjdą inne, gdy zmieni się choć jeden
 // bit danych. Miesza po 8 bajtów naraz, a brakujące na końcu liczy jako zera.
 inline std::uint32_t checksum(View data) {
-    std::uint64_t h = data.size();
-    for (size_t i = 0; i < data.size(); i += 8) {
+    // Cztery sumy naraz, bo jedna musiałaby czekać na wynik poprzedniego mnożenia.
+    // Słowo numer i (8 bajtów, ostatnie dopełnione zerami) trafia do sumy numer i % 4.
+    constexpr std::uint64_t K = 0x9E3779B185EBCA87u;
+    auto mix = [](std::uint64_t sum, std::uint64_t word) {
+        sum = (sum ^ word) * K;
+        return sum ^ sum >> 32;
+    };
+    std::array<std::uint64_t, 4> sums{0, 1, 2, 3};
+    size_t i = 0;
+    for (; i + 32 <= data.size(); i += 32)
+        for (size_t k = 0; k < 4; ++k) sums[k] = mix(sums[k], load<std::uint64_t>(&data[i + 8 * k]));
+    for (size_t k = 0; i < data.size(); i += 8, ++k) {
         std::uint64_t word = 0;
-        if (i + 8 <= data.size()) word = load<std::uint64_t>(&data[i]);
-        else for (size_t j = i; j < data.size(); ++j) word |= std::uint64_t{data[j]} << (8 * (j - i));
-        h = (h ^ word) * 0x9E3779B185EBCA87u;
-        h ^= h >> 32;
+        for (size_t b = 0; b < 8 && i + b < data.size(); ++b) word |= std::uint64_t{data[i + b]} << (8 * b);
+        sums[k] = mix(sums[k], word);
     }
-    return static_cast<std::uint32_t>(h);
+    std::uint64_t all = data.size();
+    for (const std::uint64_t sum : sums) all = mix(all, sum);
+    return static_cast<std::uint32_t>(all);
 }
 
 // Czyta kolejne bajty. Gdy ich zabraknie, daje zera i zapamiętuje `failed`, dzięki
