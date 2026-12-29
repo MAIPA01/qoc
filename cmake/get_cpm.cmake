@@ -1,4 +1,4 @@
-# Pobiera CPM.cmake (menedżer bibliotek dla CMake) i sprawdza, czy to dokładnie ten plik.
+# Downloads CPM.cmake (a library manager for CMake) and checks that it is exactly this file.
 set(CPM_DOWNLOAD_VERSION 0.43.2)
 set(CPM_DOWNLOAD_LOCATION "${CMAKE_BINARY_DIR}/cmake/CPM_${CPM_DOWNLOAD_VERSION}.cmake")
 file(DOWNLOAD

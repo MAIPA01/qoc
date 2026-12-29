@@ -1,8 +1,8 @@
-// Wspólne narzędzia QOC do czytania i pisania bajtów.
+// QOC's shared tools for reading and writing bytes.
 //
-// ZASADA: każda liczba dłuższa niż bajt jest zapisana jako little-endian, czyli od
-// najmłodszego bajtu. Liczba 0x1234 to w pliku bajty 34 12. Obowiązuje to zawsze,
-// niezależnie od procesora, dlatego liczby zapisujemy i czytamy tylko funkcjami stąd.
+// RULE: every number longer than a byte is stored as little-endian, that is starting with the
+// lowest byte. The number 0x1234 is the bytes 34 12 in the file. This always holds, whatever the
+// processor, so numbers are only written and read with the functions here.
 
 #pragma once
 #include <array>
@@ -23,8 +23,8 @@ namespace qoc {
 
 using std::size_t;
 using Byte = std::uint8_t;
-// Zwykły std::vector najpierw wypełnia nowe miejsce zerami. My i tak zaraz je zapisujemy, więc to pomijamy.
-// Gdy zera są potrzebne, trzeba o nie poprosić: resize(n, 0).
+// A plain std::vector first fills new space with zeros. We write to it right away, so we skip that.
+// Where zeros are needed, ask for them: resize(n, 0).
 template <typename T>
 struct NoZeros : std::allocator<T> {
     template <typename U> struct rebind { using other = NoZeros<U>; };
@@ -53,10 +53,10 @@ void store(Byte* p, T value) {
     std::memcpy(p, &value, sizeof value);
 }
 
-// 8 bajtów jako liczba, w której pierwszy bajt jest najstarszy. Tak czyta się kolejne bity.
+// 8 bytes as a number whose first byte is the highest one. This is how successive bits are read.
 inline std::uint64_t loadBig(const Byte* p) { return std::byteswap(load<std::uint64_t>(p)); }
 
-// Podpowiedź dla procesora: te dane zaraz się przydadzą. Nie zmienia wyniku, tylko czas.
+// A hint for the processor: this data is needed soon. It does not change the result, only the time.
 inline void prefetch([[maybe_unused]] const void* p) {
 #if defined(__GNUC__) || defined(__clang__)
     __builtin_prefetch(p);
@@ -65,14 +65,14 @@ inline void prefetch([[maybe_unused]] const void* p) {
 #endif
 }
 
-// Suma kontrolna: 4 bajty, które prawie na pewno wyjdą inne, gdy zmieni się choć jeden
-// bit danych. Miesza po 8 bajtów naraz, a brakujące na końcu liczy jako zera.
+// Checksum: 4 bytes that almost certainly differ if even one bit of the data changes.
+// Mixes 8 bytes at a time and counts missing bytes at the end as zeros.
 class Checksum {
 public:
-    // Dane są gotowe aż do końca `data`. Dolicza to, czego jeszcze nie było, po 32 bajty.
+    // The data is ready up to the end of `data`. Adds whatever has not been counted yet, 32 bytes at a time.
     void add(View data) {
-        // Cztery sumy naraz, bo jedna musiałaby czekać na wynik poprzedniego mnożenia.
-        // Słowo numer i (8 bajtów, ostatnie dopełnione zerami) trafia do sumy numer i % 4.
+        // Four sums at once, because a single one would have to wait for the previous multiplication.
+        // Word number i (8 bytes, the last one padded with zeros) goes to sum number i % 4.
         auto sums = sums_;
         for (; done_ + 32 <= data.size(); done_ += 32)
             for (size_t k = 0; k < 4; ++k) sums[k] = mix(sums[k], load<std::uint64_t>(&data[done_ + 8 * k]));
@@ -101,8 +101,8 @@ private:
 };
 inline std::uint32_t checksum(View data) { return Checksum().finish(data); }
 
-// Czyta kolejne bajty. Gdy ich zabraknie, daje zera i zapamiętuje `failed`, dzięki
-// czemu uszkodzony plik nie wyjdzie poza bufor.
+// Reads one byte after another. When there are none left, it gives zeros and remembers `failed`,
+// so a damaged file cannot reach outside the buffer.
 class Reader {
 public:
     Reader() = default;

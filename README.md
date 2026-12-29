@@ -1,63 +1,85 @@
 # QOC – Quite OK Compression
 
-Prosty i szybki format bezstratnej kompresji dowolnych danych, wzorowany na QOI. C++23, bez zewnętrznych bibliotek.
+A simple and fast format for lossless compression of any data, inspired by QOI. Written in C++23. The only external library is Monocypher, and only encryption needs it.
 
-To wersja testowa. Format może się jeszcze zmienić, więc nie trzymaj w nim jedynej kopii ważnych plików.
+This is a test version. The format may still change, so do not keep your only copy of important files in it.
 
-## Budowanie
+## Who is it for?
 
-Potrzebny jest CMake 3.21, Ninja i Clang 19 albo nowszy.
+QOC is at its best with raw, uncompressed data full of numbers: pixels, sound, video frames, tables, measurements and programs. It is meant for data that is packed once and read many times.
+
+It is a good choice for:
+
+- **Games and programs** that keep a mix of raw assets in one package. Use `high`, or `fast` if reading on many cores matters most.
+- **Measurements and simulations**: records from sensors, scientific arrays, binary logs. Our test records shrink to 12%, while `zstd --ultra -22` stops at 31%.
+- **Learning.** The whole format fits on three pages, and the code is short and commented.
+- **Your own projects** in C++ that need a small library made of headers only.
+
+Choose something else for:
+
+- **Files that are already compressed**: JPG, PNG, MP4, MP3, ZIP. QOC cannot make them noticeably smaller. The same goes for game textures in BC formats and Ogg sound; we have not measured those yet.
+- **Text, source code and ordinary folders.** zstd makes smaller files here, and its quicker modes also unpack faster.
+- **Only photos or only music.** A format made for one kind of data wins, for example FLAC for music.
+- **Many tiny files packed one by one.** Pack them together as a folder instead.
+- **Data larger than your memory.** The program keeps the whole input and the whole result in memory.
+- **Important backups.** The format is new, may still change, and only this program can read it.
+
+See [how it compares with other programs](#how-it-compares-with-other-programs) for the numbers.
+
+## Building
+
+You need CMake 3.21, Ninja and Clang 19 or newer.
 
     cmake --preset release
     cmake --build --preset release
     ctest --preset release
 
-Program powstaje jako `build/release/src/qoc`. Wersję do debugowania daje preset `debug`, a trafia ona do `build/debug`.
+The program is built as `build/release/src/qoc`. The preset `debug` gives a version for debugging in `build/debug`.
 
-Gdy `clang++` w systemie jest starszy niż 19, podaj nazwę nowszego: `cmake --preset release -DCMAKE_CXX_COMPILER=clang++-19`.
+If the `clang++` in your system is older than 19, give the name of a newer one: `cmake --preset release -DCMAKE_CXX_COMPILER=clang++-19`.
 
-Pierwsza konfiguracja pobiera z internetu bibliotekę Monocypher do szyfrowania. Bez internetu dodaj `-DQOC_ENCRYPTION=OFF`.
+The first configuration downloads the Monocypher library for encryption. Without internet access, add `-DQOC_ENCRYPTION=OFF`.
 
-Działa też GCC 14: `cmake -B build/gcc -DCMAKE_CXX_COMPILER=g++-14`. Sprawdzone na Linuksie, w Windows jeszcze nie.
+GCC 14 works too: `cmake -B build/gcc -DCMAKE_CXX_COMPILER=g++-14`. Tested on Linux, not yet on Windows.
 
-## Użycie
+## Usage
 
-    qoc compress   zdjecia zdjecia.qoc            # folder albo plik; krócej: c
-    qoc compress   plik plik.qoc                  # szybko
-    qoc compress   plik plik.qoc -m ultra         # najmniejszy wynik, najwolniej
-    qoc list       zdjecia.qoc                    # krócej: l
-    qoc decompress zdjecia.qoc gdzie              # krócej: d
-    qoc decompress zdjecia.qoc gdzie -f zdjecia/kot.png
+    qoc compress   photos photos.qoc              # a folder or a file; short: c
+    qoc compress   file file.qoc                  # quick
+    qoc compress   file file.qoc -m ultra         # smallest result, slowest
+    qoc list       photos.qoc                     # short: l
+    qoc decompress photos.qoc where               # short: d
+    qoc decompress photos.qoc where -f photos/cat.png
 
-Tryby od najszybszego: `fast`, `high`, `max`, `ultra`. Wszystkie opcje: `qoc --help`.
+Modes from the fastest: `fast`, `high`, `max`, `ultra`. All options: `qoc --help`.
 
-## Pliki
+## Files
 
-| Plik | Co zawiera |
+| File | What it holds |
 |---|---|
-| `src/include/qoc/qoc.hpp` | format i rozpakowanie, czytaj od tego |
-| `src/include/qoc/qoc_encode.hpp` | pakowanie |
-| `src/include/qoc/qoc_archive.hpp` | foldery |
-| `src/include/qoc/qoc_crypt.hpp` | szyfrowanie hasłem |
-| `src/include/qoc/huffman.hpp` | skracanie bajtów kodami Huffmana, z dokładnym opisem |
-| `src/include/qoc/bytes.hpp` | czytanie i pisanie liczb, suma kontrolna |
-| `src/src/main.cpp` | program `qoc` |
-| `tests/test.cpp` | testy; `qoc_test 30000` robi więcej losowych prób |
-| `docs/` | specyfikacja po polsku i angielsku, logo |
+| `src/include/qoc/qoc.hpp` | the format and unpacking, start reading here |
+| `src/include/qoc/qoc_encode.hpp` | packing |
+| `src/include/qoc/qoc_archive.hpp` | folders |
+| `src/include/qoc/qoc_crypt.hpp` | encryption with a password |
+| `src/include/qoc/huffman.hpp` | making bytes shorter with Huffman codes, with a detailed description |
+| `src/include/qoc/bytes.hpp` | reading and writing numbers, checksum |
+| `src/src/main.cpp` | the `qoc` program |
+| `tests/test.cpp` | tests; `qoc_test 30000` makes more random attempts |
+| `docs/` | the specification in [English](docs/qoc-specification-en.pdf) and [Polish](docs/qoc-specification-pl.pdf), the logo |
 
-## Szyfrowanie hasłem
+## Encryption with a password
 
-    qoc compress zdjecia zdjecia.qoc -P
+    qoc compress photos photos.qoc -P
 
-Program sam pyta o hasło, także przy `decompress` i `list`. Ze skryptu można je podać na wejściu: `echo hasło | qoc ...`. Zaszyfrowane jest wszystko, także nazwy plików. Widać tylko, że to plik QOC, i jego wielkość.
+The program asks for the password, also with `decompress` and `list`. A script can supply it on the input: `echo password | qoc ...`. Everything is encrypted, file names too. All that can be seen is that it is a QOC file, and its size.
 
-Klucz powstaje z hasła przez Argon2id (256 MiB pamięci, 3 przebiegi), a dane szyfruje XChaCha20-Poly1305. Oba bierzemy z biblioteki Monocypher. Zmieniony lub urwany plik zostanie odrzucony.
+The key is derived from the password with Argon2id (256 MiB of memory, 3 passes), and the data is encrypted with XChaCha20-Poly1305. Both come from the Monocypher library. A file that was changed or cut off is rejected.
 
-- **Zapomnianego hasła nie da się odzyskać.**
-- Bezpieczeństwo zależy od hasła. Najlepsze jest kilka losowych słów.
-- Wielkość archiwum zdradza, jak dobrze dane się spakowały. Nie pakuj razem swoich tajemnic i danych, które może podsunąć ktoś obcy.
+- **A forgotten password cannot be recovered.**
+- The security depends on the password. A few random words work best.
+- The size of an archive reveals how well the data packed. Do not pack your secrets together with data that a stranger may have supplied.
 
-## We własnym programie
+## In your own program
 
     #include <qoc/qoc_encode.hpp>
 
@@ -65,9 +87,9 @@ Klucz powstaje z hasła przez Argon2id (256 MiB pamięci, 3 przebiegi), a dane s
     s.level = qoc::Level::High;
     qoc::Bytes packed = qoc::encode(data, s);
 
-    auto data = qoc::decode(packed);   // std::expected: dane albo opis błędu
+    auto unpacked = qoc::decode(packed);   // std::expected: the data or a description of the error
 
-Do samego rozpakowania wystarczy `qoc/qoc.hpp`. W CMake: `target_link_libraries(program PRIVATE qoc::qoc)`.
+For unpacking alone, `qoc/qoc.hpp` is enough. In CMake: `target_link_libraries(program PRIVATE qoc::qoc)`.
 
 ## How our encoder works
 

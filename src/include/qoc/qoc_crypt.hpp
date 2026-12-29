@@ -1,17 +1,17 @@
-// Szyfrowanie pliku .qoc hasłem.
+// Encrypting a .qoc file with a password.
 //
-// Zaszyfrowany plik to opakowanie na zwykły, gotowy plik .qoc. Bez hasła nie widać nic poza jego
-// wielkością: ani treści, ani nazw plików, ani ustawień.
+// An encrypted file is a wrapper around an ordinary, finished .qoc file. Without the password only its
+// size is visible: neither the content, nor the file names, nor the settings.
 //
-//   nagłówek (36 bajtów): "qoc", rodzaj = 2, wielkość pliku w środku u64, sól 16 bajtów,
-//                         pamięć w KiB u32, przebiegi u32
-//   części:               po 1 MB zaszyfrowanego pliku (ostatnia może być krótsza) i pieczęć, 16 bajtów
+//   header (36 bytes): "qoc", kind = 2, size of the file inside u64, salt 16 bytes,
+//                      memory in KiB u32, passes u32
+//   parts:             1 MB of the encrypted file each (the last may be shorter) and a seal, 16 bytes
 //
-// Nie ma tu własnej kryptografii. Całą robi biblioteka Monocypher:
-//   Argon2id           robi z hasła klucz. Celowo zajmuje dużo pamięci i czasu, żeby zgadywanie haseł
-//                      było drogie. Losowa sól sprawia, że to samo hasło daje w każdym pliku inny klucz.
-//   XChaCha20-Poly1305 szyfruje i pieczętuje. Zmiana choćby jednego bitu, przestawienie części albo
-//                      obcięcie pliku psuje pieczęć i plik zostaje odrzucony.
+// There is no cryptography of our own here. The Monocypher library does all of it:
+//   Argon2id           makes a key out of the password. It takes a lot of memory and time on purpose, to make
+//                      guessing passwords expensive. Thanks to a random salt the same password gives a different key in every file.
+//   XChaCha20-Poly1305 encrypts and seals. Changing a single bit, swapping parts or cutting the file
+//                      breaks a seal, and the file is rejected.
 
 #pragma once
 #include <expected>
@@ -36,15 +36,15 @@
 
 namespace qoc {
 
-// Ile kosztuje sprawdzenie jednego hasła? Wartości trafiają do pliku, więc można je kiedyś zwiększyć.
+// How much does checking one password cost? The values go to the file, so they can be raised some day.
 struct KeyCost {
     std::uint32_t memory = 256u << 10, passes = 3;  // 256 MiB
 };
-constexpr KeyCost maxKeyCost{1u << 20, 16};  // więcej odrzucamy, żeby złośliwy plik nie zajął całej pamięci
+constexpr KeyCost maxKeyCost{1u << 20, 16};  // we reject more, so that a malicious file cannot take all the memory
 
 constexpr size_t cryptPart = 1u << 20, sealSize = 16, saltSize = 16;
 
-// Tekst albo klucz, który na końcu znika z pamięci.
+// A text or key that disappears from memory in the end.
 struct Secret {
     std::string text;
     Secret() = default;
@@ -54,19 +54,19 @@ struct Secret {
     ~Secret() { crypto_wipe(text.data(), text.size()); }
 };
 
-// Losowe bajty prosto z systemu.
+// Random bytes straight from the system.
 inline void fillRandom(std::span<Byte> out) {
 #ifdef _WIN32
     const bool ok = BCryptGenRandom(nullptr, out.data(), static_cast<ULONG>(out.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
 #else
     const bool ok = getentropy(out.data(), out.size()) == 0;
 #endif
-    if (!ok) throw std::runtime_error("system nie dał losowych bajtów, więc nie da się bezpiecznie zaszyfrować");
+    if (!ok) throw std::runtime_error("the system gave no random bytes, so it is not possible to encrypt safely");
 }
 
 class Cipher {
 public:
-    // `header` jest częścią każdej pieczęci, więc jego też nie da się zmienić.
+    // `header` is part of every seal, so it cannot be changed either.
     Cipher(View header, const Secret& password) : header_(header.begin(), header.end()) {
         Reader reader(header.subspan(12));
         const View salt = reader.take(saltSize);
@@ -80,7 +80,7 @@ public:
     Cipher& operator=(const Cipher&) = delete;
     ~Cipher() { crypto_wipe(key_.data(), key_.size()); }
 
-    // `out` ma o sealSize bajtów więcej niż `in`.
+    // `out` has sealSize more bytes than `in`.
     void lock(size_t part, View in, std::span<Byte> out) const {
         crypto_aead_lock(out.data(), &out[in.size()], key_.data(), nonce(part).data(), header_.data(), header_.size(), in.data(), in.size());
     }
@@ -89,7 +89,7 @@ public:
     }
 
 private:
-    // Klucz jest w każdym pliku inny, więc wystarczy, że numery części się nie powtarzają.
+    // The key is different in every file, so it is enough that part numbers do not repeat.
     static std::array<Byte, 24> nonce(size_t part) {
         std::array<Byte, 24> result{};
         for (size_t i = 0; i < 8; ++i) result[i] = static_cast<Byte>(std::uint64_t{part} >> (8 * i));
@@ -120,13 +120,13 @@ inline Bytes encrypt(View file, const Secret& password, unsigned threads = 0, Ke
 }
 
 inline std::expected<Bytes, std::string_view> decrypt(View in, const Secret& password, unsigned threads = 0) {
-    if (!isEncrypted(in)) return std::unexpected("plik nie jest zaszyfrowany");
+    if (!isEncrypted(in)) return std::unexpected("the file is not encrypted");
     Reader reader(in.subspan(4));
     const std::uint64_t size = reader.number(8);
     reader.take(saltSize);
     const std::uint64_t memory = reader.number(4), passes = reader.number(4);
-    if (size > in.size() || encryptedSize(size) != in.size()) return std::unexpected("plik jest urwany albo uszkodzony");
-    if (memory < 8 || memory > maxKeyCost.memory || passes < 1 || passes > maxKeyCost.passes) return std::unexpected("plik jest uszkodzony (koszt klucza)");
+    if (size > in.size() || encryptedSize(size) != in.size()) return std::unexpected("the file is cut off or damaged");
+    if (memory < 8 || memory > maxKeyCost.memory || passes < 1 || passes > maxKeyCost.passes) return std::unexpected("the file is damaged (cost of the key)");
 
     const Cipher cipher(in.first(encryptedHeaderSize), password);
     Bytes out(static_cast<size_t>(size));
@@ -135,8 +135,8 @@ inline std::expected<Bytes, std::string_view> decrypt(View in, const Secret& pas
         const auto part = std::span(out).subspan(i * cryptPart, std::min(cryptPart, out.size() - i * cryptPart));
         if (!cipher.unlock(i, in.subspan(encryptedHeaderSize + i * (cryptPart + sealSize), part.size() + sealSize), part)) ok = false;
     });
-    // Nie wiadomo, co z tego jest prawdą, bo z zewnątrz oba przypadki wyglądają tak samo.
-    if (!ok) return std::unexpected("złe hasło albo plik został zmieniony");
+    // We do not know which one is true, because both cases look the same from outside.
+    if (!ok) return std::unexpected("wrong password, or the file was changed");
     return out;
 }
 

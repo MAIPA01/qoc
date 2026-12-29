@@ -1,4 +1,4 @@
-// Program qoc. Wszystkie nazwy plików w środku to tekst UTF-8, także w Windows.
+// The qoc program. All file names inside are UTF-8 text, also on Windows.
 
 #include <qoc/qoc_archive.hpp>
 #ifdef QOC_ENCRYPTION
@@ -17,37 +17,37 @@ using qoc::fail, qoc::toPath, qoc::toText, qoc::readFile, qoc::writeFile;
 namespace fs = std::filesystem;
 
 constexpr const char* help =
-    "qoc compress   PLIK_LUB_FOLDER WYNIK.qoc [opcje]    pakuj      (krócej: c)\n"
-    "qoc decompress ARCHIWUM.qoc WYNIK [-t N]            rozpakuj   (krócej: d)\n"
-    "qoc decompress ARCHIWUM.qoc FOLDER -f ŚCIEŻKA       wyjmij z folderu jeden plik\n"
-    "qoc list       ARCHIWUM.qoc                         co jest w środku (krócej: l)\n"
+    "qoc compress   FILE_OR_FOLDER RESULT.qoc [options]  pack     (short: c)\n"
+    "qoc decompress ARCHIVE.qoc RESULT [-t N]            unpack   (short: d)\n"
+    "qoc decompress ARCHIVE.qoc FOLDER -f PATH           extract one file from a folder\n"
+    "qoc list       ARCHIVE.qoc                          show what is inside (short: l)\n"
     "\n"
-    "Pakowanie:\n"
-    "  -m, --mode TRYB        0 albo fast   szybko (domyślnie)\n"
-    "                         1 albo high   mniejszy plik, wolniej\n"
-    "                         2 albo max    jeszcze mniejszy, jeszcze wolniej\n"
-    "                         3 albo ultra  najmniejszy plik, najwolniej\n"
-    "  -c, --chunk 4M         największy chunk, 1K-64M (domyślnie 4M, dla ultra 8M)\n"
-    "  -p, --package 100M     podziel na paczki najwyżej tej wielkości: wynik.qoc, wynik.001.qoc, ...\n"
-    "  -P, --password         zaszyfruj hasłem, program sam o nie zapyta; zapomnianego nie da się odzyskać\n"
+    "Packing:\n"
+    "  -m, --mode MODE        0 or fast    quick (default)\n"
+    "                         1 or high    smaller file, slower\n"
+    "                         2 or max     even smaller, even slower\n"
+    "                         3 or ultra   smallest file, slowest\n"
+    "  -c, --chunk 4M         largest chunk, 1K-64M (default 4M, for ultra 8M)\n"
+    "  -p, --package 100M     split into packages of at most this size: result.qoc, result.001.qoc, ...\n"
+    "  -P, --password         encrypt with a password, the program asks for it; a forgotten one cannot be recovered\n"
     "\n"
-    "Każdy chunk sam wybiera jednostkę i filtr. Można mu pomóc albo go zmusić:\n"
-    "  -u, --unit 4           podstawowa jednostka w bajtach, 1-255 (domyślnie 1);\n"
-    "                         chunk użyje innej tylko wtedy, gdy wyraźnie pomaga\n"
-    "  -U, --force-unit 4     dokładnie taka jednostka w każdym chunku\n"
-    "  -x, --x86              zawsze filtr dla programów\n"
-    "  -d, --delta            zawsze filtr delta, pomaga np. w tabelach\n"
-    "  -F, --no-filter        nigdy nie używaj filtra\n"
+    "Every chunk chooses its unit and filter by itself. You can help or force it:\n"
+    "  -u, --unit 4           default unit in bytes, 1-255 (normally 1);\n"
+    "                         a chunk uses another one only if it clearly helps\n"
+    "  -U, --force-unit 4     exactly this unit in every chunk\n"
+    "  -x, --x86              always the filter for programs\n"
+    "  -d, --delta            always the delta filter, helps with tables for example\n"
+    "  -F, --no-filter        never use a filter\n"
     "\n"
-    "Rozpakowanie:\n"
-    "  -f, --file ŚCIEŻKA     wyjmij tylko ten plik lub podfolder (można podać kilka razy)\n"
+    "Unpacking:\n"
+    "  -f, --file PATH        extract only this file or subfolder (may be given several times)\n"
     "\n"
-    "Zawsze:\n"
-    "  -t, --tasks 4          liczba wątków (domyślnie wszystkie)\n"
-    "  -h, --help             ta pomoc\n";
+    "Always:\n"
+    "  -t, --tasks 4          number of threads (default: all)\n"
+    "  -h, --help             this help\n";
 
-// Paczki to pocięty plik: archiwum.qoc (główna, z nagłówkiem), archiwum.001.qoc,
-// archiwum.002.qoc, ... Sklejone po kolei dają cały plik.
+// Packages are a file cut into pieces: archive.qoc (the main one, with the header), archive.001.qoc,
+// archive.002.qoc, ... Joined in order they give the whole file.
 fs::path partName(const fs::path& name, std::size_t number) {
     return name.parent_path() / toPath(std::format("{}.{:03}{}", toText(name.stem()), number, toText(name.extension())));
 }
@@ -59,10 +59,10 @@ std::size_t writeParts(const fs::path& name, qoc::View data, std::size_t partSiz
     return number + 1;
 }
 
-// Dla archiwum.012.qoc zwraca archiwum.qoc, a dla innych nazw to samo.
+// For archive.012.qoc returns archive.qoc, for other names the same name.
 fs::path mainName(const fs::path& name) {
     const fs::path stem = name.stem();
-    const std::string number = toText(stem.extension());  // np. ".012"
+    const std::string number = toText(stem.extension());  // for example ".012"
     if (number.size() < 4 || !std::all_of(number.begin() + 1, number.end(), [](char c) { return c >= '0' && c <= '9'; })) return name;
     return name.parent_path() / toPath(toText(stem.stem()) + toText(name.extension()));
 }
@@ -70,13 +70,13 @@ fs::path mainName(const fs::path& name) {
 qoc::Bytes readParts(fs::path name) {
     qoc::Bytes data = readFile(name);
     if (const fs::path first = mainName(name); !qoc::hasHeader(data) && !qoc::isEncrypted(data) && first != name) {
-        if (!fs::exists(first)) fail("to jest jedna z paczek, a brakuje pliku głównego: " + toText(first));
+        if (!fs::exists(first)) fail("this is one of the packages, but the main file is missing: " + toText(first));
         name = first;
         data = readFile(name);
     }
     for (std::size_t number = 1; !qoc::isWhole(data); ++number) {
         const fs::path next = partName(name, number);
-        if (!fs::exists(next)) fail("plik jest urwany albo brakuje paczki: " + toText(next));
+        if (!fs::exists(next)) fail("the file is cut off or a package is missing: " + toText(next));
         qoc::append(data, readFile(next));
     }
     return data;
@@ -92,7 +92,7 @@ std::size_t parseNumber(std::string text, std::size_t min, std::size_t max) {
     std::size_t value = 0;
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
     if (error != std::errc{} || end != text.data() + text.size() || value > max / scale || value * scale < min)
-        fail(std::format("'{}' powinno być liczbą od {} do {}", original, min, max));
+        fail(std::format("'{}' should be a number from {} to {}", original, min, max));
     return value * scale;
 }
 
@@ -101,9 +101,9 @@ struct Options {
     std::string input, output;
     qoc::Settings settings;
     bool chunkGiven = false;
-    std::size_t partSize = 0;         // 0 = bez paczek
+    std::size_t partSize = 0;         // 0 = no packages
     bool encrypt = false;
-    std::vector<std::string> wanted;  // pliki z -f, puste = wszystkie
+    std::vector<std::string> wanted;  // files given with -f, empty = all
 };
 
 qoc::Level parseLevel(const std::string& text) {
@@ -111,14 +111,14 @@ qoc::Level parseLevel(const std::string& text) {
     if (text == "1" || text == "high") return qoc::Level::High;
     if (text == "2" || text == "max") return qoc::Level::Max;
     if (text == "3" || text == "ultra") return qoc::Level::Ultra;
-    fail(std::format("nieznany tryb '{}', możliwe: 0/fast, 1/high, 2/max, 3/ultra", text));
+    fail(std::format("unknown mode '{}', possible: 0/fast, 1/high, 2/max, 3/ultra", text));
 }
 
 Options parseOptions(const std::vector<std::string>& args) {
     Options o;
     qoc::Settings& s = o.settings;
     std::vector<std::string> names;
-    bool packing = false;  // czy podano opcję, która ma sens tylko przy pakowaniu
+    bool packing = false;  // was an option given that only makes sense for packing?
     bool wantsHelp = false;
     for (std::size_t i = 0; i < args.size(); ++i) {
         std::string option = args[i];
@@ -126,7 +126,7 @@ Options parseOptions(const std::vector<std::string>& args) {
             names.push_back(option);
             continue;
         }
-        // Wartość może stać po spacji albo po znaku równości: --mode max, --mode=max.
+        // The value may follow after a space or an equals sign: --mode max, --mode=max.
         std::string attached;
         const std::size_t equals = option.find('=');
         const bool hasAttached = equals != std::string::npos;
@@ -136,15 +136,15 @@ Options parseOptions(const std::vector<std::string>& args) {
         auto value = [&] {
             usedValue = true;
             if (hasAttached) return attached;
-            if (++i == args.size()) fail("brakuje wartości po " + option);
+            if (++i == args.size()) fail("missing value after " + option);
             return args[i];
         };
         auto setFilter = [&](qoc::Filter filter) {
-            if (s.filter && *s.filter != filter) fail("można wybrać tylko jedno z: --x86, --delta, --no-filter");
+            if (s.filter && *s.filter != filter) fail("only one of these can be chosen: --x86, --delta, --no-filter");
             s.filter = filter;
         };
 
-        bool general = true;  // opcja, która działa z każdym poleceniem
+        bool general = true;  // an option that works with every command
         if (is("-h", "--help")) wantsHelp = true;
         else if (is("-t", "--tasks")) s.threads = static_cast<unsigned>(parseNumber(value(), 1, 1024));
         else if (is("-f", "--file")) o.wanted.push_back(value());
@@ -161,8 +161,8 @@ Options parseOptions(const std::vector<std::string>& args) {
         else if (is("-x", "--x86")) setFilter(qoc::Filter::X86);
         else if (is("-d", "--delta")) setFilter(qoc::Filter::Delta);
         else if (is("-F", "--no-filter")) setFilter(qoc::Filter::None);
-        else fail("nieznana opcja: " + option);
-        if (hasAttached && !usedValue) fail("ta opcja nie przyjmuje wartości: " + option);
+        else fail("unknown option: " + option);
+        if (hasAttached && !usedValue) fail("this option takes no value: " + option);
     }
     if (wantsHelp || names.empty()) return o;
 
@@ -170,20 +170,20 @@ Options parseOptions(const std::vector<std::string>& args) {
     if (isCommand("c", "compress")) o.command = Options::Command::Compress;
     else if (isCommand("d", "decompress")) o.command = Options::Command::Decompress;
     else if (isCommand("l", "list")) o.command = Options::Command::List;
-    else fail("nieznane polecenie: " + names[0] + " (pomoc: qoc --help)");
+    else fail("unknown command: " + names[0] + " (help: qoc --help)");
 
     const bool list = o.command == Options::Command::List, compress = o.command == Options::Command::Compress;
-    if (names.size() != (list ? 2 : 3)) fail(list ? "podaj jedno archiwum: qoc list ARCHIWUM.qoc" : "podaj dwie nazwy: co i dokąd (pomoc: qoc --help)");
-    if (packing && !compress) fail("tryb, chunk, jednostkę, filtr, paczki i hasło ustawia się tylko przy pakowaniu");
-    if (!o.wanted.empty() && o.command != Options::Command::Decompress) fail("--file działa tylko przy rozpakowaniu");
+    if (names.size() != (list ? 2 : 3)) fail(list ? "give one archive: qoc list ARCHIVE.qoc" : "give two names: what and where to (help: qoc --help)");
+    if (packing && !compress) fail("mode, chunk, unit, filter, packages and password can only be set when packing");
+    if (!o.wanted.empty() && o.command != Options::Command::Decompress) fail("--file only works when unpacking");
     o.input = names[1];
     if (!list) o.output = names[2];
     return o;
 }
 
 #ifdef QOC_ENCRYPTION
-// Czyta hasło tak, żeby nie było go widać na ekranie. Gdy wejście to nie terminal, czyta jeden wiersz,
-// więc hasło można podać ze skryptu. W opcji programu nie wolno, bo zobaczyłyby je inne programy.
+// Reads a password so that it does not show on the screen. If the input is not a terminal, it reads one line,
+// so a script can supply the password. An option is not allowed, because other programs could see it.
 bool isTerminal() {
 #ifdef _WIN32
     DWORD mode = 0;
@@ -194,7 +194,7 @@ bool isTerminal() {
 }
 std::string readPassword(const char* question) {
     std::string text;
-    text.reserve(1024);  // od razu dużo miejsca, żeby hasło nie zostawiało kopii w pamięci
+    text.reserve(1024);  // plenty of room right away, so that the password leaves no copies in memory
     if (isTerminal()) std::print(stderr, "{}", question);
 #ifdef _WIN32
     const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
@@ -206,7 +206,7 @@ std::string readPassword(const char* question) {
         const bool ok = ReadConsoleW(input, wide.data(), 511, &count, nullptr);
         SetConsoleMode(input, mode);
         std::println(stderr, "");
-        if (!ok) fail("nie mogę odczytać hasła");
+        if (!ok) fail("cannot read the password");
         while (count > 0 && (wide[count - 1] == L'\n' || wide[count - 1] == L'\r')) --count;
         text.resize(1023);
         text.resize(static_cast<std::size_t>(WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(count), text.data(), 1023, nullptr, nullptr)));
@@ -233,29 +233,29 @@ std::string readPassword(const char* question) {
 }
 #endif
 
-// Pyta o hasło do nowego archiwum i szyfruje gotowy plik.
+// Asks for a password for a new archive and encrypts the finished file.
 qoc::Bytes lockWithPassword([[maybe_unused]] const qoc::Bytes& file, [[maybe_unused]] unsigned threads) {
 #ifdef QOC_ENCRYPTION
-    const qoc::Secret password(readPassword("Hasło: "));
-    if (password.text.empty()) fail("hasło nie może być puste");
+    const qoc::Secret password(readPassword("Password: "));
+    if (password.text.empty()) fail("the password must not be empty");
     if (isTerminal()) {
-        if (password.text.size() < 12) std::println(stderr, "Uwaga: krótkie hasło łatwo zgadnąć. Lepiej użyć kilku losowych słów.");
-        if (qoc::Secret(readPassword("Powtórz hasło: ")).text != password.text) fail("hasła się różnią");
+        if (password.text.size() < 12) std::println(stderr, "Warning: a short password is easy to guess. A few random words are better.");
+        if (qoc::Secret(readPassword("Repeat the password: ")).text != password.text) fail("the passwords differ");
     }
     return qoc::encrypt(file, password, threads);
 #else
-    fail("ten program zbudowano bez szyfrowania (QOC_ENCRYPTION)");
+    fail("this program was built without encryption (QOC_ENCRYPTION)");
 #endif
 }
 
-// Czyta archiwum, a jeśli jest zaszyfrowane, pyta o hasło.
+// Reads an archive, and if it is encrypted, asks for the password.
 qoc::Bytes readArchive(const fs::path& name, [[maybe_unused]] unsigned threads) {
     qoc::Bytes data = readParts(name);
     if (!qoc::isEncrypted(data)) return data;
 #ifdef QOC_ENCRYPTION
-    return qoc::orFail(qoc::decrypt(data, qoc::Secret(readPassword("Hasło: ")), threads));
+    return qoc::orFail(qoc::decrypt(data, qoc::Secret(readPassword("Password: ")), threads));
 #else
-    fail("plik jest zaszyfrowany, a ten program zbudowano bez szyfrowania (QOC_ENCRYPTION)");
+    fail("the file is encrypted, but this program was built without encryption (QOC_ENCRYPTION)");
 #endif
 }
 
@@ -263,21 +263,21 @@ void compress(Options o) {
     const fs::path input = toPath(o.input), output = toPath(o.output);
     qoc::Bytes data;
     if (fs::is_directory(input)) {
-        // Wynik może leżeć w pakowanym folderze, ale nie może pakować sam siebie.
+        // The result may lie in the folder being packed, but must not pack itself.
         const fs::path self = fs::weakly_canonical(output);
         std::size_t skipped = 0;
         data = qoc::packFolder(input, [&](const fs::path& file) { return mainName(fs::weakly_canonical(file)) == self; }, skipped);
-        if (skipped > 0) std::println("pominięto dowiązania i pliki specjalne: {}", skipped);
+        if (skipped > 0) std::println("skipped links and special files: {}", skipped);
         o.settings.archive = true;
-        if (!o.chunkGiven && o.settings.level == qoc::Level::Fast) o.settings.chunk = 8u << 20;  // w folderze podobne pliki leżą daleko od siebie
+        if (!o.chunkGiven && o.settings.level == qoc::Level::Fast) o.settings.chunk = 8u << 20;  // similar files in a folder lie far apart
     } else {
         data = readFile(input);
     }
     qoc::Bytes packed = qoc::encode(data, o.settings);
     if (o.encrypt) packed = lockWithPassword(packed, o.settings.threads);
-    std::print("{} -> {} bajtów ({:.2f}%)", data.size(), packed.size(),
+    std::print("{} -> {} bytes ({:.2f}%)", data.size(), packed.size(),
                100.0 * static_cast<double>(packed.size()) / static_cast<double>(std::max<std::size_t>(data.size(), 1)));
-    if (o.partSize > 0) std::print(", paczek: {}", writeParts(output, packed, o.partSize));
+    if (o.partSize > 0) std::print(", packages: {}", writeParts(output, packed, o.partSize));
     else writeFile(output, packed);
     std::println("");
 }
@@ -286,9 +286,9 @@ void decompress(const Options& o) {
     const qoc::Bytes packed = readArchive(toPath(o.input), o.settings.threads);
     const auto file = qoc::orFail(qoc::open(packed));
     if (file.archive) {
-        std::println("wypakowano plików: {}", qoc::extract(file, toPath(o.output), o.wanted, o.settings.threads));
+        std::println("files extracted: {}", qoc::extract(file, toPath(o.output), o.wanted, o.settings.threads));
     } else {
-        if (!o.wanted.empty()) fail("w tym archiwum jest jeden plik, a nie folder, więc --file nie ma tu sensu");
+        if (!o.wanted.empty()) fail("this archive holds one file and not a folder, so --file makes no sense here");
         writeFile(toPath(o.output), qoc::orFail(qoc::decodeRange(file, 0, file.size, o.settings.threads)));
     }
 }
@@ -297,7 +297,7 @@ void list(const Options& o) {
     const qoc::Bytes packed = readArchive(toPath(o.input), o.settings.threads);
     const auto file = qoc::orFail(qoc::open(packed));
     if (!file.archive) {
-        std::println("jeden plik, {} bajtów po rozpakowaniu", file.size);
+        std::println("one file, {} bytes after unpacking", file.size);
         return;
     }
     std::size_t files = 0;
@@ -308,7 +308,7 @@ void list(const Options& o) {
         ++files;
         bytes += entry.size;
     }
-    std::println("{:>14}  plików: {}, w archiwum {} bajtów, daty w UTC", bytes, files, packed.size());
+    std::println("{:>14}  files: {}, {} bytes in the archive, dates in UTC", bytes, files, packed.size());
 }
 
 int run(const std::vector<std::string>& args) {
@@ -322,7 +322,7 @@ int run(const std::vector<std::string>& args) {
         }
         return 0;
     } catch (const std::exception& e) {
-        std::println(stderr, "Błąd: {}", e.what());
+        std::println(stderr, "Error: {}", e.what());
         return 1;
     }
 }
@@ -331,7 +331,7 @@ int run(const std::vector<std::string>& args) {
 int wmain(int argc, wchar_t** argv) {
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
-        const auto text = std::filesystem::path(argv[i]).u8string();  // z UTF-16 na UTF-8
+        const auto text = std::filesystem::path(argv[i]).u8string();  // from UTF-16 to UTF-8
         args.emplace_back(text.begin(), text.end());
     }
     return run(args);

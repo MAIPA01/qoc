@@ -1,4 +1,4 @@
-// Testy: losowe dane tam i z powrotem, celowo uszkodzone pliki i foldery.
+// Tests: random data there and back, files damaged on purpose, and folders.
 #include <qoc/qoc_archive.hpp>
 #ifdef QOC_ENCRYPTION
 #include <qoc/qoc_crypt.hpp>
@@ -10,7 +10,7 @@ namespace fs = std::filesystem;
 
 void expect(bool ok, const char* what) {
     if (ok) return;
-    std::println("BŁĄD: {}", what);
+    std::println("ERROR: {}", what);
     std::exit(1);
 }
 bool refuses(auto&& work) {
@@ -21,35 +21,35 @@ bool refuses(auto&& work) {
 void testFolders() {
     const fs::path base = fs::temp_directory_path() / "qoc_test_folder";
     fs::remove_all(base);
-    const fs::path in = base / "źródło";
-    fs::create_directories(in / "pusty folder");
+    const fs::path in = base / "źródło";  // Polish letters on purpose: names do not have to be ASCII
+    fs::create_directories(in / "empty folder");
     fs::create_directories(in / "a" / "b");
     const auto text = [](std::string s) { return qoc::Bytes(s.begin(), s.end()); };
     const std::vector<std::pair<std::string, qoc::Bytes>> files{
-        {"a.txt", text("ala ma kota")}, {"a/b/zażółć.txt", qoc::Bytes(300000, 7)}, {"a/pusty.bin", {}}, {"ab.txt", text("ab")}, {"a/b.txt", qoc::Bytes(5000, 'x')}};
+        {"a.txt", text("the quick brown fox")}, {"a/b/zażółć.txt", qoc::Bytes(300000, 7)}, {"a/empty.bin", {}}, {"ab.txt", text("ab")}, {"a/b.txt", qoc::Bytes(5000, 'x')}};
     for (const auto& [name, content] : files) qoc::writeFile(in / qoc::toPath(name), content);
     qoc::writeTime(in / "a.txt", 1000000000);
 
     size_t skipped = 0;
     qoc::Settings s;
     s.archive = true;
-    s.chunk = 1024;  // dużo chunków, żeby pliki leżały na granicach
+    s.chunk = 1024;  // many chunks, so that files lie on their borders
     const qoc::Bytes packed = qoc::encode(qoc::packFolder(in, [](const fs::path&) { return false; }, skipped), s);
     const qoc::File file = qoc::orFail(qoc::open(packed));
 
-    expect(qoc::extract(file, base / "wszystko", {}) == files.size(), "liczba plików");
-    for (const auto& [name, content] : files) expect(qoc::readFile(base / "wszystko" / "źródło" / qoc::toPath(name)) == content, "treść pliku");
-    expect(fs::is_directory(base / "wszystko" / "źródło" / "pusty folder"), "pusty folder");
-    expect(qoc::readTime(base / "wszystko" / "źródło" / "a.txt") == 1000000000, "data pliku");
-    expect(refuses([&] { qoc::extract(file, base / "wszystko", {}); }), "nadpisywanie plików");
+    expect(qoc::extract(file, base / "all", {}) == files.size(), "number of files");
+    for (const auto& [name, content] : files) expect(qoc::readFile(base / "all" / "źródło" / qoc::toPath(name)) == content, "content of a file");
+    expect(fs::is_directory(base / "all" / "źródło" / "empty folder"), "empty folder");
+    expect(qoc::readTime(base / "all" / "źródło" / "a.txt") == 1000000000, "date of a file");
+    expect(refuses([&] { qoc::extract(file, base / "all", {}); }), "overwriting files");
 
-    expect(qoc::extract(file, base / "jeden", {"źródło/a/b.txt"}) == 1, "jeden plik");
-    expect(qoc::readFile(base / "jeden" / "źródło" / "a" / "b.txt") == files[4].second, "treść jednego pliku");
-    expect(qoc::extract(file, base / "podfolder", {"źródło/a/"}) == 3, "podfolder");
-    expect(refuses([&] { qoc::extract(file, base / "brak", {"źródło/nie ma"}); }), "nieistniejący plik");
+    expect(qoc::extract(file, base / "one", {"źródło/a/b.txt"}) == 1, "one file");
+    expect(qoc::readFile(base / "one" / "źródło" / "a" / "b.txt") == files[4].second, "content of one file");
+    expect(qoc::extract(file, base / "subfolder", {"źródło/a/"}) == 3, "subfolder");
+    expect(refuses([&] { qoc::extract(file, base / "none", {"źródło/missing"}); }), "file that does not exist");
 
-    // Złośliwe archiwum: ścieżka wychodzi z folderu.
-    for (const std::string path : {"../ucieczka.txt", "/ucieczka.txt", "a/../../ucieczka.txt"}) {
+    // A malicious archive: the path leads out of the folder.
+    for (const std::string path : {"../escape.txt", "/escape.txt", "a/../../escape.txt"}) {
         qoc::Bytes evil;
         qoc::put(evil, 12 + 18 + path.size(), 8);
         qoc::put(evil, 1, 4);
@@ -59,11 +59,11 @@ void testFolders() {
         evil.insert(evil.end(), path.begin(), path.end());
         qoc::append(evil, text("ha"));
         const qoc::Bytes evilPacked = qoc::encode(evil, s);
-        expect(refuses([&] { qoc::extract(qoc::orFail(qoc::open(evilPacked)), base / "cel", {}); }), "niebezpieczna ścieżka");
+        expect(refuses([&] { qoc::extract(qoc::orFail(qoc::open(evilPacked)), base / "target", {}); }), "unsafe path");
     }
-    expect(!fs::exists(base / "ucieczka.txt"), "plik poza folderem");
+    expect(!fs::exists(base / "escape.txt"), "file outside the folder");
 
-    // Uszkodzone listy plików nie mogą spowodować awarii.
+    // Damaged lists of files must not cause a crash.
     std::mt19937 rng(2);
     const qoc::Bytes good = qoc::packFolder(in, [](const fs::path&) { return false; }, skipped);
     for (int k = 0; k < 3000; ++k) {
@@ -76,10 +76,10 @@ void testFolders() {
         refuses([&] { qoc::readList(qoc::orFail(qoc::open(badPacked))); });
     }
     fs::remove_all(base);
-    std::println("foldery OK");
+    std::println("folders OK");
 }
 
-// Koniec pliku poznajemy po wielkościach z nagłówków, więc nie trzeba znacznika końca.
+// The end of the file follows from the sizes in the headers, so no end marker is needed.
 void testEnding() {
     {
         qoc::Bytes data(5000);
@@ -87,24 +87,24 @@ void testEnding() {
         qoc::Settings s;
         s.chunk = 1024;
         const qoc::Bytes packed = qoc::encode(data, s);
-        expect(qoc::decode(packed) == data && qoc::isWhole(packed), "cały plik");
+        expect(qoc::decode(packed) == data && qoc::isWhole(packed), "whole file");
         for (size_t n = 0; n < packed.size(); ++n) {
-            expect(!qoc::decode(qoc::View(packed).first(n)), "urwany plik");
-            expect(n < 1 || !qoc::isWhole(qoc::View(packed).first(n)), "urwany plik wygląda na cały");
+            expect(!qoc::decode(qoc::View(packed).first(n)), "file cut off");
+            expect(n < 1 || !qoc::isWhole(qoc::View(packed).first(n)), "file cut off looks whole");
         }
         for (size_t n = 1; n < 40; ++n) {
             qoc::Bytes longer = packed;
             longer.resize(packed.size() + n);
-            expect(!qoc::decode(longer), "bajty za końcem pliku");
+            expect(!qoc::decode(longer), "bytes after the end of the file");
         }
         qoc::Bytes other = packed;
         other[3] = '9';
-        expect(!qoc::decode(other), "nieznane flagi");
+        expect(!qoc::decode(other), "unknown kind");
     }
-    std::println("koniec pliku OK");
+    std::println("end of file OK");
 }
 
-// Chunki, które kopiują z wcześniejszych: różne wielkości, filtry i liczby wątków.
+// Chunks that copy from earlier ones: various sizes, filters and numbers of threads.
 void testLinked() {
     std::mt19937 rng(3);
     qoc::Bytes once(90000);
@@ -127,15 +127,15 @@ void testLinked() {
                         s.forceUnit = true;
                         if (filter >= 0) s.filter = static_cast<qoc::Filter>(filter);
                         const qoc::Bytes packed = qoc::encode(data, s);
-                        expect(qoc::decode(packed, threads) == data, "chunki kopiujące z wcześniejszych");
+                        expect(qoc::decode(packed, threads) == data, "chunks that copy from earlier ones");
                         const qoc::File file = qoc::orFail(qoc::open(packed));
                         for (const auto& c : file.chunks) linked += c.settings.linked;
                         const auto part = qoc::decodeRange(file, 200000, 1000, threads);
-                        expect(part && std::ranges::equal(*part, qoc::View(data).subspan(200000, 1000)), "fragment danych");
+                        expect(part && std::ranges::equal(*part, qoc::View(data).subspan(200000, 1000)), "part of the data");
                     }
-    expect(linked > 0, "żaden chunk nie korzysta z wcześniejszych");
+    expect(linked > 0, "no chunk uses earlier ones");
 
-    // Powtórzenie dalej niż 16 MB wymaga odległości na 4 bajtach.
+    // A repeat farther than 16 MB needs a 4-byte distance.
     qoc::Bytes distant((17u << 20) + 500);
     for (auto& byte : distant) byte = static_cast<qoc::Byte>(rng());
     qoc::append(distant, qoc::Bytes(distant.begin(), distant.begin() + 300000));
@@ -143,13 +143,13 @@ void testLinked() {
         qoc::Settings s;
         s.level = qoc::Level::High;
         const qoc::Bytes packed = qoc::encode(distant, s);
-        expect(packed.size() < distant.size() - 200000, "dalekie powtórzenie się nie skróciło");
-        expect(qoc::decode(packed) == distant, "dalekie powtórzenie");
+        expect(packed.size() < distant.size() - 200000, "a distant repeat did not get shorter");
+        expect(qoc::decode(packed) == distant, "distant repeat");
     }
-    std::println("łańcuchy chunków OK");
+    std::println("chains of chunks OK");
 }
 
-// Każdy filtr musi dać się cofnąć, także na danych pełnych bajtów, które wyglądają jak rozkazy procesora.
+// Every filter must be reversible, also on data full of bytes that look like processor instructions.
 void testFilters() {
     std::mt19937 rng(5);
     const qoc::Byte codes[] = {0xE8, 0xE9, 0x0F, 0x80, 0x8F, 0x48, 0x4F, 0x8B, 0x8D, 0x05, 0x3D, 0x00, 0xFF, 0x01};
@@ -164,52 +164,52 @@ void testFilters() {
             const qoc::View changed = qoc::filterChunk(data, c, room);
             qoc::Bytes back(changed.begin(), changed.end());
             qoc::undoFilter(back, c);
-            expect(back == data, "filtr nie wrócił do tych samych danych");
+            expect(back == data, "the filter did not return the same data");
         }
     }
-    std::println("filtry OK");
+    std::println("filters OK");
 }
 
 #ifdef QOC_ENCRYPTION
 void testEncryption() {
-    const qoc::KeyCost cheap{64, 1};  // słaby klucz, tylko żeby test był szybki
-    const qoc::Secret password(std::string("długie hasło, zażółć")), other(std::string("długie hasło, zażółc"));
+    const qoc::KeyCost cheap{64, 1};  // a weak key, only to make the test quick
+    const qoc::Secret password(std::string("a long password, zażółć")), other(std::string("a long password, zażółc"));
     qoc::Bytes data(3000);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<qoc::Byte>(i * i / 300);
     const qoc::Bytes file = qoc::encode(data, {});
     const qoc::Bytes locked = qoc::encrypt(file, password, 0, cheap);
-    expect(qoc::decrypt(locked, password) == file && qoc::isWhole(locked), "szyfrowanie");
-    expect(!qoc::decrypt(locked, other), "przyjęte złe hasło");
-    expect(!qoc::open(locked), "zaszyfrowany plik otwarty bez hasła");
-    expect(qoc::encrypt(file, password, 0, cheap) != locked, "dwa szyfrowania dały to samo");
+    expect(qoc::decrypt(locked, password) == file && qoc::isWhole(locked), "encryption");
+    expect(!qoc::decrypt(locked, other), "wrong password accepted");
+    expect(!qoc::open(locked), "encrypted file opened without a password");
+    expect(qoc::encrypt(file, password, 0, cheap) != locked, "encrypting twice gave the same result");
     for (size_t i = 0; i < locked.size(); ++i) {
-        if (i >= 28 && i < 36) continue;  // koszt klucza: osobno niżej, bo może zająć dużo pamięci
+        if (i >= 28 && i < 36) continue;  // the cost of the key: checked separately below, because it can take a lot of memory
         qoc::Bytes changed = locked;
         changed[i] ^= 1;
-        expect(!qoc::decrypt(changed, password), "przyjęty zmieniony plik");
-        expect(!qoc::decrypt(qoc::View(locked).first(i), password) && !qoc::isWhole(qoc::View(locked).first(i)), "przyjęty urwany plik");
+        expect(!qoc::decrypt(changed, password), "changed file accepted");
+        expect(!qoc::decrypt(qoc::View(locked).first(i), password) && !qoc::isWhole(qoc::View(locked).first(i)), "cut off file accepted");
     }
     qoc::Bytes changed = locked;
     changed[28] ^= 1;
-    expect(!qoc::decrypt(changed, password), "przyjęta zmiana kosztu klucza");
+    expect(!qoc::decrypt(changed, password), "changed key cost accepted");
     changed[31] = 255;
-    expect(!qoc::decrypt(changed, password), "przyjęty za duży koszt klucza");
+    expect(!qoc::decrypt(changed, password), "key cost that is too high accepted");
 
-    // Kilka części po 1 MB: nie wolno ich przestawić, a wielkość na granicy musi działać.
+    // Several parts of 1 MB: they must not be swapped, and a size on the border has to work.
     for (const size_t size : {size_t{0}, size_t{1}, qoc::cryptPart, qoc::cryptPart + 1, 3 * qoc::cryptPart}) {
         const qoc::Bytes big(size, 7);
         qoc::Bytes parts = qoc::encrypt(big, password, 3, cheap);
-        expect(qoc::decrypt(parts, password, 2) == big, "wielkość pliku w szyfrowaniu");
+        expect(qoc::decrypt(parts, password, 2) == big, "file size in encryption");
         if (size < 2 * qoc::cryptPart) continue;
         const auto first = parts.begin() + qoc::encryptedHeaderSize, second = first + static_cast<std::ptrdiff_t>(qoc::cryptPart + qoc::sealSize);
         std::swap_ranges(first, second, second);
-        expect(!qoc::decrypt(parts, password), "przyjęte przestawione części");
+        expect(!qoc::decrypt(parts, password), "swapped parts accepted");
     }
-    std::println("szyfrowanie OK");
+    std::println("encryption OK");
 }
 #endif
 
-// Liczba losowych prób: qoc_test 30000. Bez niej 2000.
+// The number of random attempts: qoc_test 30000. Without it, 2000.
 int main(int argc, char** argv) {
     const int attempts = argc > 1 ? std::stoi(argv[1]) : 2000;
     testFolders();
@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
         auto packed = qoc::encode(b, s);
         const auto back = qoc::decode(packed, 1 + rng() % 3);
         const size_t limit = qoc::headerSize + b.size() + qoc::chunkHeaderSize * (b.size() / (s.chunk - 24) + 1);
-        if (!back || *back != b || packed.size() > limit) { std::println("BLAD: rozmiar {}, jednostka {}", b.size(), unit); std::exit(1); }
+        if (!back || *back != b || packed.size() > limit) { std::println("ERROR: size {}, unit {}", b.size(), unit); std::exit(1); }
         return packed;
     };
     for (size_t unit : {1, 2, 3, 4, 5, 7, 16, 255})
@@ -261,5 +261,5 @@ int main(int argc, char** argv) {
         (d ? accepted : rejected)++;
         if (d && *d != b) ++damagedButAccepted;
     }
-    std::println("testy OK; uszkodzone: odrzucone {}, przyjęte ze złą treścią {}", rejected, damagedButAccepted);
+    std::println("tests OK; damaged files: {} rejected, {} accepted with wrong content", rejected, damagedButAccepted);
 }

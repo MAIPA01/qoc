@@ -1,43 +1,43 @@
-// Kody Huffmana - skracanie bajtów
+// Huffman codes: making bytes shorter
 //
-// POMYSŁ
-//   Zwykły bajt zawsze zajmuje 8 bitów. Jeśli jednak jedne bajty są dużo częstsze od innych,
-//   opłaca się dać częstym krótkie kody, a rzadkim długie. Przykład dla "AAAABBCD":
+// IDEA
+//   A plain byte always takes 8 bits. But if some bytes are much more frequent than others, it pays
+//   to give the frequent ones short codes and the rare ones long codes. Example for "AAAABBCD":
 //
-//        A  0         4 razy po 1 bit
-//        B  10        2 razy po 2 bity
-//        C  110       1 raz    3 bity
-//        D  111       1 raz    3 bity       razem 14 bitów zamiast 64
+//        A  0         4 times 1 bit
+//        B  10        2 times 2 bits
+//        C  110       once    3 bits
+//        D  111       once    3 bits       14 bits in total instead of 64
 //
-//   Żaden kod nie jest początkiem innego, więc wiadomo, gdzie kończy się jeden, a zaczyna następny.
-//   U nas kod ma od 1 do 11 bitów.
+//   No code is the beginning of another one, so it is clear where one ends and the next starts.
+//   Our codes have 1 to 11 bits.
 //
-// CO TRZEBA ZAPISAĆ
-//   Tylko długości kodów. Same kody wynikają z długości: bajty ustawiamy od najkrótszego kodu
-//   do najdłuższego, a przy równych długościach od mniejszego bajtu. Kody to kolejne liczby.
+// WHAT HAS TO BE STORED
+//   Only the lengths of the codes. The codes follow from them: sort the bytes from the shortest
+//   code to the longest, and bytes with equal lengths by value. The codes are consecutive numbers.
 //
-// ODCZYTANIE BAJTU
-//   Tabela ma 2048 = 2^11 miejsc, tyle ile jest możliwych układów 11 bitów. W tej samej kolejności
-//   co wyżej każdy bajt dostaje 2^(11 - długość) kolejnych miejsc. W przykładzie:
+// READING A BYTE
+//   A table has 2048 = 2^11 places, one for every combination of 11 bits. In the same order as
+//   above, each byte gets the next 2^(11 - length) places. In the example:
 //
 //        A  0...1023     B  1024...1535     C  1536...1791     D  1792...2047
 //
-//   Patrzymy na 11 następnych bitów jak na liczbę. Miejsce o tym numerze mówi, jaki to bajt
-//   i ile bitów naprawdę zajął. O tyle idziemy dalej. Bity czytamy od najstarszego w bajcie.
+//   We look at the next 11 bits as a number. The place with this number tells which byte it is and
+//   how many bits it really took. We move on by that many. Bits are read from the highest in a byte.
 //
-// CZTERY CZĘŚCI
-//   Porcję dzielimy na 4 kawałki, każdy z własnymi bitami. Procesor czyta je wtedy równocześnie,
-//   zamiast czekać, aż się dowie, gdzie zaczyna się następny kod.
+// FOUR PARTS
+//   A portion is divided into 4 pieces, each with bits of its own. The processor can then read them
+//   at the same time instead of waiting to learn where the next code starts.
 //
-// ZAPIS W PLIKU
-//   rozmiar danych (4 bajty), potem porcje po 65536 bajtów danych (ostatnia krótsza).
-//   Każda porcja ma własne kody i zaczyna się od bajtu rodzaju:
+// IN THE FILE
+//   the size of the data (4 bytes), then portions of 65536 bytes of data (the last one is shorter).
+//   Every portion has its own codes and starts with a byte that tells its kind:
 //
-//     0  bez zmian:  same bajty
-//     1  jeden bajt: ten bajt, powtórzony na całą porcję
-//     2  Huffman:    32 bajty mapy: bit b%8 bajtu b/8 mówi, czy bajt b występuje
-//                    długość kodu każdego występującego bajtu, po 4 bity (najpierw młodsze)
-//                    wielkości czterech części (po 2 bajty), potem te części
+//     0  unchanged:  the bytes themselves
+//     1  one byte:   this byte, repeated for the whole portion
+//     2  Huffman:    a map of 32 bytes: bit b%8 of byte b/8 tells whether byte b occurs
+//                    the code length of every byte that occurs, 4 bits each (low half first)
+//                    the sizes of the four parts (2 bytes each), then the parts
 
 #pragma once
 #include <algorithm>
@@ -48,24 +48,24 @@
 
 namespace qoc::huffman {
 
-constexpr size_t longest = 11;  // najdłuższy kod w bitach
+constexpr size_t longest = 11;  // the longest code, in bits
 constexpr size_t places = 1 << longest;
 constexpr size_t portionSize = 65536;
 
 enum Kind : Byte { Unchanged, OneByte, Shortened };
 
 using Counts = std::array<std::uint32_t, 256>;
-using Lengths = std::array<Byte, 256>;  // 0: bajt nie występuje
+using Lengths = std::array<Byte, 256>;  // 0: the byte does not occur
 
-// Która część porcji: `n` bajtów dzielimy na 4 równe kawałki, ostatnie mogą być krótsze.
+// Where a part starts: `n` bytes are divided into 4 equal pieces, the last ones may be shorter.
 constexpr size_t partStart(size_t n, size_t part) { return std::min(n, (n + 3) / 4 * part); }
 
-// Dobiera długości kodów. Bierze dwa najrzadsze bajty i łączy je w parę, potem znowu dwa najrzadsze
-// (para liczy się jak jeden bajt) i tak dalej. Każde połączenie wydłuża kody w środku o 1 bit.
+// Chooses the code lengths. Takes the two rarest bytes and joins them into a pair, then again the two
+// rarest (a pair counts as one byte) and so on. Every join makes the codes inside it 1 bit longer.
 inline Lengths chooseLengths(Counts counts) {
     struct Node {
         std::uint64_t count;
-        size_t number;  // 0-255 to bajty, dalej pary
+        size_t number;  // 0-255 are bytes, the rest are pairs
         bool operator>(const Node& other) const { return std::pair(count, number) > std::pair(other.count, other.number); }
     };
     while (true) {
@@ -88,13 +88,13 @@ inline Lengths chooseLengths(Counts counts) {
         for (size_t b = 0; b < 256; ++b)
             if (counts[b] > 0) most = std::max(most, depth[b] = depth[parent[b]] + 1), lengths[b] = static_cast<Byte>(depth[b]);
         if (most <= longest) return lengths;
-        for (auto& count : counts) count = (count + 1) / 2;  // za długie: wyrównaj częstości i spróbuj znowu
+        for (auto& count : counts) count = (count + 1) / 2;  // too long: make the counts more even and try again
     }
 }
 
-// Rozdaje bajtom miejsca w tabeli: give(bajt, pierwsze miejsce, ile miejsc). Zwraca, ile rozdano.
+// Hands out places in the table: give(byte, first place, number of places). Returns how many were given.
 inline size_t shareOut(const Lengths& lengths, auto&& give) {
-    std::array<size_t, longest + 2> start{};  // start[l]: pierwsze miejsce dla kodów o długości l
+    std::array<size_t, longest + 2> start{};  // start[l]: the first place for codes of length l
     for (const Byte length : lengths) if (length > 0) start[length + 1u] += places >> length;
     for (size_t l = 1; l < start.size(); ++l) start[l] += start[l - 1];
     if (start.back() != places) return start.back();
@@ -128,7 +128,7 @@ inline void packPortion(View in, Bytes& out) {
     body.resize(sizes + 8);
     for (size_t part = 0; part < 4; ++part) {
         const size_t before = body.size();
-        std::uint64_t bits = 0;  // bity, które czekają na zapisanie
+        std::uint64_t bits = 0;  // bits waiting to be written
         size_t waiting = 0;
         for (const Byte b : in.subspan(partStart(in.size(), part), partStart(in.size(), part + 1) - partStart(in.size(), part))) {
             bits = bits << lengths[b] | code[b];
@@ -169,18 +169,18 @@ inline bool unpackPortion(Reader& in, std::span<Byte> out) {
     std::array<Place, places> table;
     if (shareOut(lengths, [&](size_t b, size_t place, size_t count) { std::fill_n(&table[place], count, Place{lengths[b], static_cast<Byte>(b)}); }) != places) return false;
 
-    std::array<size_t, 4> sizes, read{};  // read: ile bitów każdej części już przeczytano
+    std::array<size_t, 4> sizes, read{};  // read: how many bits of each part have been read
     for (auto& size : sizes) size = in.number(2);
     std::array<View, 4> bits;
     for (size_t part = 0; part < 4; ++part) bits[part] = in.take(sizes[part]);
     if (in.failed) return false;
 
-    // Najpierw szybko: 5 kodów na raz z każdej części, bo 5 * 11 bitów na pewno mieści się w 8 bajtach.
-    const size_t count = out.size() - partStart(out.size(), 3), quarter = partStart(out.size(), 1);  // ostatnia część jest najkrótsza
+    // The fast way first: 5 codes at a time from each part, because 5 * 11 bits always fit in 8 bytes.
+    const size_t count = out.size() - partStart(out.size(), 3), quarter = partStart(out.size(), 1);  // the last part is the shortest
     constexpr size_t together = 5;
     size_t done = 0;
     while (true) {
-        size_t rounds = (count - done) / together;  // tyle rund na pewno nie wyjdzie poza dane
+        size_t rounds = (count - done) / together;  // this many rounds certainly stay inside the data
         for (size_t part = 0; part < 4; ++part) rounds = std::min(rounds, sizes[part] < read[part] / 8 + 8 ? 0 : (sizes[part] - read[part] / 8 - 8) / 7 + 1);
         if (rounds == 0) break;
         auto [read0, read1, read2, read3] = read;
@@ -203,7 +203,7 @@ inline bool unpackPortion(Reader& in, std::span<Byte> out) {
         }
         read = {read0, read1, read2, read3};
     }
-    // Końcówka po jednym kodzie. Za końcem części są same zera.
+    // The rest one code at a time. Past the end of a part there are only zeros.
     for (size_t part = 0; part < 4; ++part) {
         const size_t end = partStart(out.size(), part + 1);
         for (size_t i = partStart(out.size(), part) + done; i < end; ++i) {
@@ -213,7 +213,7 @@ inline bool unpackPortion(Reader& in, std::span<Byte> out) {
             out[i] = place.byte;
             read[part] += place.length;
         }
-        if ((read[part] + 7) / 8 != sizes[part]) return false;  // wszystko musi być przeczytane
+        if ((read[part] + 7) / 8 != sizes[part]) return false;  // everything has to be used up
     }
     return true;
 }
@@ -223,7 +223,7 @@ inline void pack(View in, Bytes& out) {
     for (size_t i = 0; i < in.size(); i += portionSize) packPortion(in.subspan(i, std::min(portionSize, in.size() - i)), out);
 }
 
-// Za rozpakowanymi danymi zostawia `spare` zer, żeby odczyt bloków mógł brać bajty bez sprawdzania.
+// Leaves `spare` zeros after the unpacked data, so that reading blocks can take bytes without checking.
 constexpr size_t spare = 64;
 inline bool unpack(Reader& in, Bytes& out, size_t maxSize) {
     const size_t size = in.number(4);
