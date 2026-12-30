@@ -3,12 +3,13 @@
 
     python tests/bench.py testdata.qoc        test data from an archive (unpacked next to it)
     python tests/bench.py FOLDER              every file and folder inside becomes one row
+    python tests/bench.py testdata.qoc matplotlib skimage      compare with zstd and RAR only on these
 
 Build first: cmake --preset release && cmake --build --preset release
 zstd and RAR are optional: install zstd, tar and WinRAR/rar to have their columns too.
 Only the standard library of Python 3.8 or newer is needed. It takes about 5 to 15 minutes.
 """
-import filecmp, os, platform, shutil, subprocess, sys, time
+import filecmp, os, platform, shutil, subprocess, sys, tarfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = '.exe' if os.name == 'nt' else ''
@@ -22,7 +23,11 @@ def find(name, *places):
     return shutil.which(name) or next((p for p in places if os.path.exists(p)), None)
 
 
-ZSTD, TAR = find('zstd'), find('tar')
+ZSTD = find('zstd')
+# On Windows we take the tar that comes with the system. The one from MSYS2 is slower.
+TAR = os.path.join(os.environ.get('SystemRoot', ''), 'System32', 'tar.exe')
+if not os.path.exists(TAR):
+    TAR = find('tar')
 RAR = find('rar', r'C:\Program Files\WinRAR\Rar.exe', r'C:\Program Files (x86)\WinRAR\Rar.exe')
 
 
@@ -32,10 +37,10 @@ def run(*command, cwd=None):
     return time.perf_counter() - start
 
 
-def pipe(first, second):  # first | second
+def pipe(first, second, cwd):  # first | second
     start = time.perf_counter()
     a = subprocess.Popen(first, stdout=subprocess.PIPE)
-    b = subprocess.Popen(second, stdin=a.stdout)
+    b = subprocess.Popen(second, stdin=a.stdout, cwd=cwd)
     a.stdout.close()
     if b.wait() or a.wait():
         raise RuntimeError('unpacking with zstd and tar failed')
@@ -88,16 +93,18 @@ def columns(source):
         yield mode, lambda m=mode, n=number: measure(source, lambda p: run(QOC, 'c', source, p, '-m', m),
                                                      lambda p, o: run(QOC, 'd', p, o if folder else os.path.join(o, name)), 3 if n < 2 else 1)
     if ZSTD and TAR:
-        tar = os.path.join(WORK, 'folder.tar')
+        tar = os.path.join(WORK, name + '.tar')
         for title, options in (('zstd -9', ['-9']), ('zstd -22', ['--ultra', '-22', '--long=27'])):
             def pack(p, options=options):
-                if folder:
-                    run(TAR, 'cf', tar, '-C', os.path.dirname(source), name)
+                if folder and not os.path.exists(tar):  # its time does not count
+                    with tarfile.open(tar, 'w') as archive:
+                        archive.add(source, name)
                 return run(ZSTD, *options, '-T0', '-q', '-f', tar if folder else source, '-o', p)
 
             def unpack(p, o):
                 if folder:
-                    return pipe([ZSTD, '-d', '--long=27', '-q', '-c', p], [TAR, 'xf', '-', '-C', o])
+                    # No paths for tar: some versions take "C:" for the name of another computer.
+                    return pipe([ZSTD, '-d', '--long=27', '-q', '-c', p], [TAR, 'xf', '-'], o)
                 return run(ZSTD, '-d', '--long=27', '-q', '-f', p, '-o', os.path.join(o, name))
             yield title, lambda pack=pack, unpack=unpack: measure(source, pack, unpack, 1)
     if RAR:
@@ -121,7 +128,7 @@ def processor():
 
 
 def main():
-    if len(sys.argv) != 2:
+    if len(sys.argv) < 2:
         sys.exit(__doc__)
     for program in (QOC, BENCH):
         if not os.path.exists(program):
@@ -136,30 +143,42 @@ def main():
             run(QOC, 'd', data, os.path.dirname(data))
         data = folder
     names = sorted(os.listdir(data), key=lambda n: (ORDER.index(n) if n in ORDER else len(ORDER), n))
-    sources = [os.path.join(data, n) for n in names]
+    compared = sys.argv[2:] or names
+    for name in compared:
+        if name not in names:
+            sys.exit(f'there is no {name} in {data}')
 
-    lines = [f'Processor: {processor()}, {os.cpu_count()} threads', f'System: {platform.system()} {platform.release()} {platform.machine()}', '',
-             'Every cell: size after packing, speed of packing / unpacking in MB/s (whole program, with the disk).', '']
-    rows = []
-    for source in sources:
-        row = {}
+    lines = [f'Processor: {processor()}, {os.cpu_count()} threads', f'System: {platform.system()} {platform.release()} {platform.machine()}', '']
+
+    def save():  # after every step, so that nothing is lost if something goes wrong later
+        with open('bench-results.md', 'w', encoding='utf-8') as file:
+            file.write('\n'.join(lines) + '\n')
+
+    print('in memory, with 1, 2, 4... threads:', flush=True)
+    lines += ['In memory, without the disk. Speeds in MB/s for a growing number of threads:', '']
+    with subprocess.Popen([BENCH, *(os.path.join(data, n) for n in names)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as bench:
+        for line in bench.stdout:
+            lines.append(line.decode('utf-8', 'replace').rstrip())
+            print(lines[-1], flush=True)
+            save()
+
+    lines += ['', 'Every cell: size after packing, speed of packing / unpacking in MB/s (whole program, with the disk).', '']
+    for number, name in enumerate(compared):
+        source, row = os.path.join(data, name), {}
         for title, cell in columns(source):
-            print(f'{os.path.basename(source)}: {title}', end='', flush=True)
-            row[title] = cell()
-            print('  ' + row[title])
-        rows.append((source, row))
-    titles = list(rows[0][1])
-    lines += ['| data | ' + ' | '.join(titles) + ' |', '|---' * (len(titles) + 1) + '|']
-    for source, row in rows:
-        lines.append(f'| {os.path.basename(source)} ({size_of(source) / 1e6:.1f} MB) | ' + ' | '.join(row[t] for t in titles) + ' |')
-
-    print('in memory, with 1, 2, 4... threads:')
-    memory = subprocess.run([BENCH, *sources], check=True, stdout=subprocess.PIPE).stdout.decode('utf-8').replace('\r\n', '\n')
-    print(memory)
-    lines += ['', 'In memory, without the disk. Speeds in MB/s for a growing number of threads:', '', memory]
+            print(f'{name}: {title}', end='', flush=True)
+            try:
+                row[title] = cell()
+            except Exception as error:  # one failure must not waste the rest
+                row[title] = 'failed'
+                print(f'  {error} {(getattr(error, "stderr", None) or b"").decode("utf-8", "replace").strip()}')
+            else:
+                print('  ' + row[title])
+        if number == 0:
+            lines += ['| data | ' + ' | '.join(row) + ' |', '|---' * (len(row) + 1) + '|']
+        lines.append(f'| {name} ({size_of(source) / 1e6:.1f} MB) | ' + ' | '.join(row.values()) + ' |')
+        save()
     remove(WORK)
-    with open('bench-results.md', 'w', encoding='utf-8') as file:
-        file.write('\n'.join(lines))
     print('Done. The tables are in ' + os.path.abspath('bench-results.md'))
 
 
