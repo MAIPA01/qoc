@@ -3,7 +3,9 @@
 #ifdef QOC_ENCRYPTION
 #include <qoc/qoc_crypt.hpp>
 #endif
+#include <array>
 #include <cstdlib>
+#include <functional>
 #include <print>
 #include <random>
 namespace fs = std::filesystem;
@@ -317,8 +319,53 @@ void testEncryption() {
 #endif
 
 // The number of random attempts: qoc_test 30000. Without it, 2000.
+// The format is frozen: files packed by the first version have to be readable forever. format-1.qoc was packed once,
+// on 30 December 2026, and must never be replaced. It holds the data below, with every filter and every mode.
+qoc::Bytes frozenData() {
+    std::mt19937 rng(2026);
+    qoc::Bytes data;
+    for (int kind = 0; kind < 8; ++kind)
+        for (int mode = 0; mode < 4; ++mode)
+            for (size_t i = 0; i < 4800; ++i) {
+                const size_t n = data.size();
+                if (n > 6000 && i % 1600 > 1200) data.push_back(data[n - 5003]);                      // distant repeats
+                else if (n > 90 && i % 800 > 500) data.push_back(static_cast<qoc::Byte>(data[n - 60] + rng() % 5));  // small differences
+                else if (i % 5 == 0 && kind == 1) data.push_back(0xE8);                               // jumps of x86
+                else if (i % 4 == 3 && kind == 6) data.push_back(0x94);                               // jumps of ARM
+                else data.push_back(static_cast<qoc::Byte>(i % 3 ? i / 7 : rng() % 20));
+            }
+    return data;
+}
+void testFrozenFormat(bool create) {
+    const qoc::Bytes data = frozenData();
+    const fs::path name = fs::path(QOC_TESTS) / "format-1.qoc";
+    if (create) {  // only when the format changes, that is for a new version with another name
+        qoc::Bytes packed(qoc::magic.begin(), qoc::magic.end());
+        qoc::put(packed, qoc::Plain, 1);
+        qoc::put(packed, data.size(), 8);
+        for (size_t i = 0; i < 32; ++i) {
+            qoc::Settings s;
+            s.filter = static_cast<qoc::Filter>(i / 4);
+            s.level = static_cast<qoc::Level>(i % 4);
+            s.chunk = 2000;
+            qoc::append(packed, qoc::View(qoc::encode(qoc::View(data).subspan(i * 4800, 4800), s)).subspan(qoc::headerSize));
+        }
+        qoc::writeFile(name, packed);
+    }
+    const qoc::Bytes packed = qoc::readFile(name);
+    expect(qoc::decode(packed) == data, "a file packed by the first version");
+    std::array<bool, 8> filters{};
+    bool linked = false;
+    const qoc::File file = qoc::orFail(qoc::open(packed));
+    for (const auto& chunk : file.chunks) filters[static_cast<size_t>(chunk.settings.filter)] = true, linked |= chunk.settings.linked;
+    expect(std::ranges::all_of(filters, std::identity{}) && linked, "every filter in the file of the first version");
+    std::println("frozen format OK");
+}
+
 int main(int argc, char** argv) {
-    const int attempts = argc > 1 ? std::stoi(argv[1]) : 2000;
+    const bool create = argc > 1 && std::string(argv[1]) == "--create-format-file";
+    const int attempts = argc > 1 && !create ? std::stoi(argv[1]) : 2000;
+    testFrozenFormat(create);
     testFolders();
     testDisk();
     testEnding();
@@ -335,7 +382,7 @@ int main(int argc, char** argv) {
         qoc::Settings s;
         s.unit = r(3) ? unit : 1;
         s.forceUnit = r(2) == 1;
-        if (r(2)) s.filter = static_cast<qoc::Filter>(r(7));
+        if (r(2)) s.filter = static_cast<qoc::Filter>(r(8));
         s.chunk = chunks[r(4)];
         s.level = static_cast<qoc::Level>(r(4));
         s.threads = static_cast<unsigned>(1 + r(3));

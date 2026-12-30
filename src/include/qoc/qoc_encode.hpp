@@ -1109,8 +1109,10 @@ inline Choice chooseSettings(View in, Settings s) {
                 for (const size_t numbers : {2, 4}) attempt({numbers, Filter::Predict16, stride % 2 ? 2 : stride, phase}, forced);
     }
 
-    if (allowed(Filter::Parts))
+    if (allowed(Filter::Parts)) {
         for (const ChunkSettings& parts : findParts(sample)) attempt(parts, forced);
+        if (candidates.empty()) attempt({1, Filter::Parts, 0b11, 16}, forced);  // forced, but no way suits the data: blocks of 2 bytes
+    }
 
     std::ranges::stable_sort(candidates, {}, &Candidate::size);
     const size_t close = candidates[0].size + candidates[0].size / 8 + 100;

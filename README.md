@@ -2,7 +2,7 @@
 
 A simple and fast format for lossless compression of any data, inspired by QOI. Written in C++23. The only external library is Monocypher, and only encryption needs it.
 
-This is a test version. The format may still change, so do not keep your only copy of important files in it.
+The format is frozen as version 1: every file packed by this program will stay readable. A future format would get a new name, `qoc2`.
 
 ## Who is it for?
 
@@ -21,7 +21,7 @@ Choose something else for:
 - **Text, source code and ordinary folders.** zstd makes smaller files here, and its quicker modes also unpack faster.
 - **Only photos or only music.** A format made for one kind of data wins, for example FLAC for music.
 - **Many tiny files packed one by one.** Below 4 KB zstd makes smaller files. Pack them together as a folder instead.
-- **Important backups.** The format is new, may still change, and only this program can read it.
+- **Important backups.** The format is new, and only this program can read it.
 
 See [how it compares with other programs](#how-it-compares-with-other-programs) for the numbers.
 
@@ -71,6 +71,8 @@ The program reads, packs and writes the data in blocks of 256 MB, so files and f
 | `src/include/qoc/bytes.hpp` | reading and writing numbers, checksum |
 | `src/src/main.cpp` | the `qoc` program |
 | `tests/test.cpp` | tests; `qoc_test 30000` makes more random attempts |
+| `tests/format-1.qoc` | a file that every future version has to read |
+| `tests/bench.py` | comparison with zstd, tar and RAR on your computer |
 | `docs/` | the specification in [English](docs/qoc-specification-en.pdf) and [Polish](docs/qoc-specification-pl.pdf), the logo |
 
 ## Encryption with a password
@@ -220,7 +222,7 @@ const qoc::Bytes cat = file.unpack(entries[7].start, entries[7].size, 1);  // re
 
 A `DiskFile` may be used by one thread at a time. If the whole package is in memory, use `qoc::open` and `qoc::decodeRange` instead.
 
-`qoc_bench FOLDER` measures this on your own files.
+`qoc_bench FOLDER` measures this on your own files. `python tests/bench.py FOLDER --one-file` compares whole programs with the disk: qoc, RAR, tar and tar with zstd.
 
 ### Where the time goes
 
