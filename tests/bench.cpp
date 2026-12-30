@@ -57,8 +57,15 @@ int main(int argc, char** argv) try {
         const std::filesystem::path path = argv[i];
         qoc::Settings s;
         s.archive = std::filesystem::is_directory(path);
-        size_t skipped = 0;
-        const qoc::Bytes data = s.archive ? qoc::packFolder(path, [](const auto&) { return false; }, skipped) : qoc::readFile(path);
+        qoc::FolderData folder;
+        qoc::Bytes data;
+        if (s.archive) {
+            folder = qoc::scanFolder(path, [](const auto&) { return false; });
+            data.resize(static_cast<size_t>(folder.size));
+            folder.read(0, data);
+        } else {
+            data = qoc::readFile(path);
+        }
         const double megabytes = static_cast<double>(data.size()) / 1e6;
         for (const auto& [level, name] : {std::pair(qoc::Level::Fast, "fast"), std::pair(qoc::Level::High, "high"), std::pair(qoc::Level::Max, "max"), std::pair(qoc::Level::Ultra, "ultra")}) {
             s.level = level;
@@ -78,7 +85,7 @@ int main(int argc, char** argv) try {
                 single += oneFile(row, data, packed);
                 qoc::Settings one = s;
                 one.chunk = 0;
-                one.files = qoc::fileStarts(data);
+                one.files = folder.starts();
                 single += oneFile(row + " --single", data, qoc::encode(data, one));
             }
         }

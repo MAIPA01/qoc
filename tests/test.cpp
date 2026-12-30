@@ -1,5 +1,5 @@
 // Tests: random data there and back, files damaged on purpose, and folders.
-#include <qoc/qoc_archive.hpp>
+#include <qoc/qoc_disk.hpp>
 #ifdef QOC_ENCRYPTION
 #include <qoc/qoc_crypt.hpp>
 #endif
@@ -18,6 +18,14 @@ bool refuses(auto&& work) {
     return false;
 }
 
+// A folder as data to pack, all in memory.
+qoc::Bytes packFolder(const fs::path& name) {
+    const qoc::FolderData folder = qoc::scanFolder(name, [](const fs::path&) { return false; });
+    qoc::Bytes data(static_cast<size_t>(folder.size));
+    folder.read(0, data);
+    return data;
+}
+
 void testFolders() {
     const fs::path base = fs::temp_directory_path() / "qoc_test_folder";
     fs::remove_all(base);
@@ -32,25 +40,24 @@ void testFolders() {
     qoc::makeProgram(in / "ab.txt");
     const bool marks = qoc::isProgram(in / "ab.txt");  // not on Windows
 
-    size_t skipped = 0;
     qoc::Settings s;
     s.archive = true;
     s.chunk = 1024;  // many chunks, so that files lie on their borders
-    const qoc::Bytes packed = qoc::encode(qoc::packFolder(in, [](const fs::path&) { return false; }, skipped), s);
+    const qoc::Bytes packed = qoc::encode(packFolder(in), s);
     const qoc::File file = qoc::orFail(qoc::open(packed));
 
     // Every file on its own: the same content, and no file needs chunks of another one.
     for (const qoc::Level level : {qoc::Level::Fast, qoc::Level::High, qoc::Level::Ultra}) {
-        const qoc::Bytes data = qoc::packFolder(in, [](const fs::path&) { return false; }, skipped);
+        const qoc::Bytes data = packFolder(in);
         qoc::Settings one;
         one.level = level;
         one.archive = true;
-        one.files = qoc::fileStarts(data);
+        one.files = qoc::scanFolder(in, [](const fs::path&) { return false; }).starts();
         const qoc::Bytes single = qoc::encode(data, one);
         const qoc::File opened = qoc::orFail(qoc::open(single));
         expect(qoc::orFail(qoc::decode(single)) == data, "files packed on their own");
         for (const qoc::Entry& entry : qoc::readList(opened))
-            if (entry.size > 0) expect(opened.chunks[qoc::chainStart(opened, qoc::chunkAt(opened, entry.start))].start == entry.start, "a file starts its own chain");
+            if (entry.size > 0) expect(opened.chunks[opened.chunks[qoc::chunkAt(opened, entry.start)].chain].start == entry.start, "a file starts its own chain");
         const fs::path target = base / ("single" + std::to_string(static_cast<int>(level)));
         expect(qoc::extract(opened, target, {"źródło/a/b.txt", "źródło/a.txt"}) == 2, "two distant files");
         expect(qoc::readFile(target / source / "a" / "b.txt") == files[4].second, "content of a file on its own");
@@ -86,7 +93,7 @@ void testFolders() {
 
     // Damaged lists of files must not cause a crash.
     std::mt19937 rng(2);
-    const qoc::Bytes good = qoc::packFolder(in, [](const fs::path&) { return false; }, skipped);
+    const qoc::Bytes good = packFolder(in);
     for (int k = 0; k < 3000; ++k) {
         qoc::Bytes bad = good;
         for (int m = 0; m < 3; ++m) bad[rng() % 200] = static_cast<qoc::Byte>(rng());
@@ -100,6 +107,51 @@ void testFolders() {
     std::println("folders OK");
 }
 
+// Packed files that stay on the disk, whole and as packages, packed in small blocks and unpacked in small windows.
+void testDisk() {
+    const fs::path base = fs::temp_directory_path() / "qoc_test_disk";
+    fs::remove_all(base);
+    fs::create_directories(base);
+    std::mt19937 rng(3);
+    for (int k = 0; k < 60; ++k) {
+        qoc::Bytes data(rng() % 400000);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = i > 5000 && rng() % 20 ? data[i - 5000] : static_cast<qoc::Byte>(rng());
+        qoc::Settings s;
+        s.level = static_cast<qoc::Level>(k % 4);
+        s.chunk = 1024 << rng() % 6;
+        s.block = 40000;
+        const fs::path name = base / std::format("{}.qoc", k);
+        qoc::DiskSink sink(name, k % 3 ? 1000 + rng() % 50000 : 0);
+        qoc::encode(data.size(), [&](std::uint64_t place, size_t size) { return qoc::View(data).subspan(static_cast<size_t>(place), size); }, s, [&](qoc::View part) { sink.write(part); });
+        sink.finish();
+
+        qoc::DiskSource source(name);
+        const qoc::DiskFile file(source);
+        expect(file.packedSize() == sink.written(), "size of a packed file");
+        qoc::Bytes back;
+        const qoc::Window all[] = {{0, data.size()}};
+        for (const qoc::Window& window : qoc::chooseWindows(file.file(), all, 90000)) qoc::append(back, file.unpack(window.begin, window.end - window.begin, 2));
+        expect(back == data, "content of a file on the disk");
+        for (int m = 0; m < 5 && !data.empty(); ++m) {
+            const size_t begin = rng() % data.size(), size = rng() % (data.size() - begin + 1);
+            expect(std::ranges::equal(file.unpack(begin, size, 1), qoc::View(data).subspan(begin, size)), "a part of a file on the disk");
+        }
+        // Without its end or with something after it.
+        const fs::path last = qoc::partName(name, sink.parts() - 1);
+        qoc::Bytes end = qoc::readFile(last);
+        end.push_back(0);
+        qoc::writeFile(last, end);
+        expect(refuses([&] { qoc::DiskSource longer(name); qoc::DiskFile{longer}; }), "bytes after the end of a file on the disk");
+        fs::resize_file(last, end.size() - 2);
+        expect(refuses([&] { qoc::DiskSource shorter(name); qoc::DiskFile{shorter}.unpack(0, data.size(), 1); }), "cut off file on the disk");
+    }
+    // A sink that was not finished leaves nothing behind.
+    { qoc::DiskSink sink(base / "half.qoc", 10); sink.write(qoc::Bytes(35)); }
+    expect(!fs::exists(base / "half.qoc") && !fs::exists(base / "half.003.qoc"), "unfinished file left behind");
+    fs::remove_all(base);
+    std::println("disk OK");
+}
+
 // The end of the file follows from the sizes in the headers, so no end marker is needed.
 void testEnding() {
     {
@@ -108,10 +160,9 @@ void testEnding() {
         qoc::Settings s;
         s.chunk = 1024;
         const qoc::Bytes packed = qoc::encode(data, s);
-        expect(qoc::decode(packed) == data && qoc::isWhole(packed), "whole file");
+        expect(qoc::decode(packed) == data, "whole file");
         for (size_t n = 0; n < packed.size(); ++n) {
             expect(!qoc::decode(qoc::View(packed).first(n)), "file cut off");
-            expect(n < 1 || !qoc::isWhole(qoc::View(packed).first(n)), "file cut off looks whole");
         }
         for (size_t n = 1; n < 40; ++n) {
             qoc::Bytes longer = packed;
@@ -199,38 +250,68 @@ void testEncryption() {
     qoc::Bytes data(3000);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<qoc::Byte>(i * i / 300);
     const qoc::Bytes file = qoc::encode(data, {});
-    const qoc::Bytes locked = qoc::encrypt(file, password, 0, cheap);
-    expect(qoc::decrypt(locked, password) == file && qoc::isWhole(locked), "encryption");
-    expect(!qoc::decrypt(locked, other), "wrong password accepted");
+
+    const fs::path name = fs::temp_directory_path() / "qoc_test_locked.qoc";
+    const auto encrypt = [&](const qoc::Bytes& content, size_t piece) {
+        qoc::DiskSink disk(name);
+        qoc::EncryptedSink sink(disk, password, 3, cheap);
+        for (size_t i = 0; i < content.size(); i += piece) sink.write(qoc::View(content).subspan(i, std::min(piece, content.size() - i)));
+        sink.finish();
+        return qoc::readFile(name);
+    };
+    const auto decrypt = [&](qoc::View content, const qoc::Secret& key, size_t size) {
+        qoc::writeFile(name, content);
+        qoc::DiskSource disk(name);
+        return qoc::DecryptedSource(disk, key, 2).Source::read(0, size);
+    };
+    const auto accepts = [&](qoc::View content, const qoc::Secret& key, size_t size) { return !refuses([&] { decrypt(content, key, size); }); };
+
+    const qoc::Bytes locked = encrypt(file, 100);
+    const size_t size = file.size();
+    expect(decrypt(locked, password, size) == file, "encryption");
+    expect(!accepts(locked, other, size), "wrong password accepted");
     expect(!qoc::open(locked), "encrypted file opened without a password");
-    expect(qoc::encrypt(file, password, 0, cheap) != locked, "encrypting twice gave the same result");
+    expect(encrypt(file, 1000) != locked, "encrypting twice gave the same result");
     for (size_t i = 0; i < locked.size(); ++i) {
         if (i >= 28 && i < 36) continue;  // the cost of the key: checked separately below, because it can take a lot of memory
         qoc::Bytes changed = locked;
         changed[i] ^= 1;
-        expect(!qoc::decrypt(changed, password), "changed file accepted");
-        expect(!qoc::decrypt(qoc::View(locked).first(i), password) && !qoc::isWhole(qoc::View(locked).first(i)), "cut off file accepted");
+        expect(!accepts(changed, password, size), "changed file accepted");
+        expect(!accepts(qoc::View(locked).first(i), password, size), "cut off file accepted");
     }
     qoc::Bytes changed = locked;
     changed[28] ^= 1;
-    expect(!qoc::decrypt(changed, password), "changed key cost accepted");
+    expect(!accepts(changed, password, size), "changed key cost accepted");
     changed[31] = 255;
-    expect(!qoc::decrypt(changed, password), "key cost that is too high accepted");
+    expect(!accepts(changed, password, size), "key cost that is too high accepted");
+    changed = locked;
+    changed.push_back(0);
+    expect(!accepts(changed, password, size), "bytes after the end accepted");
 
     // Several parts of 1 MB: they must not be swapped, and a size on the border has to work.
-    for (const size_t size : {size_t{0}, size_t{1}, qoc::cryptPart, qoc::cryptPart + 1, 3 * qoc::cryptPart}) {
-        const qoc::Bytes big(size, 7);
-        qoc::Bytes parts = qoc::encrypt(big, password, 3, cheap);
-        expect(qoc::decrypt(parts, password, 2) == big, "file size in encryption");
-        if (size < 2 * qoc::cryptPart) continue;
+    for (const size_t all : {size_t{1}, qoc::cryptPart, qoc::cryptPart + 1, 3 * qoc::cryptPart}) {
+        qoc::Bytes big(all);
+        for (size_t i = 0; i < all; ++i) big[i] = static_cast<qoc::Byte>(i * i >> 9);
+        qoc::Bytes parts = encrypt(big, 300000);
+        expect(parts == qoc::readFile(name) && decrypt(parts, password, all) == big, "file size in encryption");
+        if (all < 2 * qoc::cryptPart) continue;
+        {
+            qoc::DiskSource disk(name);
+            qoc::DecryptedSource source(disk, password);
+            for (const size_t place : {size_t{0}, qoc::cryptPart - 5, qoc::cryptPart, 2 * qoc::cryptPart + 7})
+                for (const size_t n : {size_t{0}, size_t{1}, size_t{20}, qoc::cryptPart - 10})
+                    expect(std::ranges::equal(source.Source::read(place, n), qoc::View(big).subspan(place, n)), "a part of an encrypted file");
+        }
         // The last part is cut off and the size in the header is corrected to match.
-        qoc::Bytes shorter(parts.begin(), parts.end() - static_cast<std::ptrdiff_t>((size - 1) % qoc::cryptPart + 1 + qoc::sealSize));
-        qoc::store(&shorter[4], static_cast<std::uint64_t>((size - 1) / qoc::cryptPart * qoc::cryptPart));
-        expect(!qoc::decrypt(shorter, password), "file without its last part accepted");
+        qoc::Bytes shorter(parts.begin(), parts.end() - static_cast<std::ptrdiff_t>((all - 1) % qoc::cryptPart + 1 + qoc::sealSize));
+        const size_t less = (all - 1) / qoc::cryptPart * qoc::cryptPart;
+        qoc::store(&shorter[4], std::uint64_t{less});
+        expect(!accepts(shorter, password, less), "file without its last part accepted");
         const auto first = parts.begin() + qoc::encryptedHeaderSize, second = first + static_cast<std::ptrdiff_t>(qoc::cryptPart + qoc::sealSize);
         std::swap_ranges(first, second, second);
-        expect(!qoc::decrypt(parts, password), "swapped parts accepted");
+        expect(!accepts(parts, password, all), "swapped parts accepted");
     }
+    fs::remove(name);
     std::println("encryption OK");
 }
 #endif
@@ -239,6 +320,7 @@ void testEncryption() {
 int main(int argc, char** argv) {
     const int attempts = argc > 1 ? std::stoi(argv[1]) : 2000;
     testFolders();
+    testDisk();
     testEnding();
     testLinked();
     testFilters();

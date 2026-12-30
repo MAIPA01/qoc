@@ -35,8 +35,6 @@ enum class Level {
 // A larger chunk sees farther repeats, but leaves fewer chunks for the threads.
 constexpr size_t defaultChunk(Level level) { return level == Level::Ultra ? 8u << 20 : 4u << 20; }
 
-// This much data is packed together, as a chain of chunks that may copy from earlier chunks.
-constexpr size_t chainSize = 256u << 20;
 constexpr size_t border = 48;  // chunks start only every this many bytes, so as not to cut a unit or a block of a texture
 
 // Several threads pack one chunk: each takes a segment of about `size` bytes and first gets to know `past` bytes before it.
@@ -56,7 +54,8 @@ struct Settings {
     bool forceUnit = false;        // true: every chunk uses exactly `unit`
     std::optional<Filter> filter;  // empty: every chunk chooses its filter
     size_t chunk = 0;              // the largest size, 1 KB..64 MB, 0 = depends on the mode
-    std::vector<size_t> files;     // where the files of a folder start, see splitIntoFiles; empty = pack them together
+    size_t block = maxBlock;       // how much data to pack together, at most maxBlock; less = less memory, also for unpacking
+    std::vector<std::uint64_t> files;     // where the files of a folder start, see splitIntoFiles; empty = pack them together
     bool archive = false;          // the data is a folder, see qoc_archive.hpp
     Level level = Level::Fast;
     unsigned threads = 0;          // 0 = as many as the processor has
@@ -659,7 +658,8 @@ void planGreedy(Segment segment, size_t anyUnit, size_t diffStep, bool strong, B
             // A quick test first: does the unit match by which it has to be longer?
             const size_t next = pos + best.count;
             if (next >= total) return false;
-            if (data[next * unit] != data[(next - distance) * unit]) return true;
+            const Byte* now = data + next * unit;
+            if (*now != *(now - distance * unit)) return true;
             const size_t n = countEqual(pos, distance, maxCount);
             offer(Copy, n, 1 + distanceKind(distance) + (n >= 32), distance);
             return n < maxCount;  // whether to keep looking
@@ -1128,43 +1128,37 @@ struct Piece {
 inline void keepRepeats(View in, std::span<Piece> pieces, const Settings& s) {
     const ChunkSettings plain{s.unit};
     auto changesBytes = [&](const Piece& piece) { return piece.settings.filter != Filter::None || piece.settings.unit != plain.unit; };
-    const size_t together = std::max<size_t>(1, chainSize / pieces.front().size);  // this many pieces are searched together
-    inParallel((pieces.size() + together - 1) / together, s.threads, [&](size_t job) {
-        auto group = pieces.subspan(job * together);
-        group = group.first(std::min(together, group.size()));
-        if (std::ranges::none_of(group, changesBytes)) return;  // usually we stop here
+    if (std::ranges::none_of(pieces, changesBytes)) return;  // usually we stop here
 
-        const size_t begin = group.front().start;
-        std::vector<size_t> ends;
-        for (const Piece& piece : group) ends.push_back(piece.start + piece.size - begin);
-        std::vector<std::vector<FarCopy>> found(group.size());
-        findFar(in.subspan(begin, ends.back()), ends, found, 5, [](size_t) {});
-        // Calls use(source, size) for the repeats of piece number i, with the number of the piece they come from.
-        auto repeatsOf = [&](size_t i, auto&& use) {
-            for (const FarCopy& copy : found[i]) {
-                size_t from = std::max(copy.start, ends[i] - group[i].size) - copy.distance;
-                const size_t to = std::min(copy.end, ends[i]) - copy.distance;
-                for (auto k = static_cast<size_t>(std::ranges::upper_bound(ends, from) - ends.begin()); from < to; from = ends[k++]) use(k, std::min(to, ends[k]) - from);
-            }
-        };
-        for (size_t i = 0; i < group.size(); ++i) {
-            std::vector<size_t> repeated(i + 1);  // how much comes from each earlier piece
-            repeatsOf(i, [&](size_t source, size_t size) { repeated[source] += size; });
-            if (std::accumulate(repeated.begin(), repeated.end(), size_t{0}) <= group[i].size / 4) continue;
-            const Piece& source = group[static_cast<size_t>(std::ranges::max_element(repeated) - repeated.begin())];
-            if (source.settings == group[i].settings) continue;
-            group[i].settings = source.settings;
-            group[i].sampleSize = 0;
+    std::vector<size_t> ends;
+    for (const Piece& piece : pieces) ends.push_back(piece.start + piece.size);
+    std::vector<std::vector<FarCopy>> found(pieces.size());
+    findFar(in, ends, found, 5, [](size_t) {});
+    // Calls use(source, size) for the repeats of piece number i, with the number of the piece they come from.
+    auto repeatsOf = [&](size_t i, auto&& use) {
+        for (const FarCopy& copy : found[i]) {
+            size_t from = std::max(copy.start, ends[i] - pieces[i].size) - copy.distance;
+            const size_t to = std::min(copy.end, ends[i]) - copy.distance;
+            for (auto k = static_cast<size_t>(std::ranges::upper_bound(ends, from) - ends.begin()); from < to; from = ends[k++]) use(k, std::min(to, ends[k]) - from);
         }
-        // Do many repeats still join pieces with different settings? Then both go back to the default ones.
-        std::vector<size_t> lost(group.size());
-        for (size_t i = 0; i < group.size(); ++i)
-            repeatsOf(i, [&](size_t source, size_t size) {
-                if (group[source].settings != group[i].settings) lost[source] += size, lost[i] += size;
-            });
-        for (size_t i = 0; i < group.size(); ++i)
-            if (lost[i] > group[i].size / 4 && changesBytes(group[i])) group[i].settings = plain, group[i].sampleSize = 0;
-    });
+    };
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        std::vector<size_t> repeated(i + 1);  // how much comes from each earlier piece
+        repeatsOf(i, [&](size_t source, size_t size) { repeated[source] += size; });
+        if (std::accumulate(repeated.begin(), repeated.end(), size_t{0}) <= pieces[i].size / 4) continue;
+        const Piece& source = pieces[static_cast<size_t>(std::ranges::max_element(repeated) - repeated.begin())];
+        if (source.settings == pieces[i].settings) continue;
+        pieces[i].settings = source.settings;
+        pieces[i].sampleSize = 0;
+    }
+    // Do many repeats still join pieces with different settings? Then both go back to the default ones.
+    std::vector<size_t> lost(pieces.size());
+    for (size_t i = 0; i < pieces.size(); ++i)
+        repeatsOf(i, [&](size_t source, size_t size) {
+            if (pieces[source].settings != pieces[i].settings) lost[source] += size, lost[i] += size;
+        });
+    for (size_t i = 0; i < pieces.size(); ++i)
+        if (lost[i] > pieces[i].size / 4 && changesBytes(pieces[i])) pieces[i].settings = plain, pieces[i].sampleSize = 0;
 }
 
 // Divides the data into chunks. First it cuts the data into small pieces and chooses settings
@@ -1314,7 +1308,7 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
 inline std::vector<std::vector<Piece>> splitIntoFiles(View in, const Settings& s) {
     std::vector<std::vector<Piece>> chains(s.files.size());
     inParallel(chains.size(), s.threads, [&](size_t i) {
-        const size_t start = s.files[i], size = (i + 1 < s.files.size() ? s.files[i + 1] : in.size()) - start;
+        const auto start = static_cast<size_t>(s.files[i]), size = static_cast<size_t>(i + 1 < s.files.size() ? s.files[i + 1] : in.size()) - start;
         const size_t parts = size == 0 ? 0 : (size - 1) / (s.chunk - border) + 1;
         for (size_t k = 0; k < parts; ++k) {
             const size_t from = start + size * k / parts / border * border;
@@ -1325,14 +1319,12 @@ inline std::vector<std::vector<Piece>> splitIntoFiles(View in, const Settings& s
     return chains;
 }
 
-inline Bytes encode(View in, Settings s) {
-    if (s.chunk == 0) s.chunk = defaultChunk(s.level);
-    Bytes out(magic.begin(), magic.end());
-    put(out, s.archive ? Folder : Plain, 1);
-    put(out, in.size(), 8);
+// Packs data that does not copy from any earlier data. `s.files` are places in this data.
+inline Bytes encodeBlock(View in, const Settings& s) {
+    std::vector<Bytes> packed;
     if (!s.files.empty()) {
         const auto chains = splitIntoFiles(in, s);
-        std::vector<Bytes> packed(chains.size());
+        packed.resize(chains.size());
         Settings one = s;
         one.threads = 1;
         inParallel(chains.size(), s.threads, [&](size_t i) {  // small files: every thread takes one
@@ -1340,23 +1332,43 @@ inline Bytes encode(View in, Settings s) {
         });
         for (size_t i = 0; i < chains.size(); ++i)  // large files: all threads together
             if (chains[i].size() > 1) encodeChain(in, chains[i], s, packed[i]);
-        for (const Bytes& chain : packed) append(out, chain);
-        return out;
+    } else if (const std::vector<Piece> pieces = splitIntoChunks(in, s); s.level == Level::Fast) {
+        packed.resize(pieces.size());  // fast mode does not look for distant repeats, so there every chunk stands alone
+        inParallel(pieces.size(), s.threads, [&](size_t i) { encodeChain(in, std::span(pieces).subspan(i, 1), s, packed[i]); });
+    } else {
+        encodeChain(in, pieces, s, packed.emplace_back());
     }
-    const std::vector<Piece> pieces = splitIntoChunks(in, s);
-    for (size_t i = 0; i < pieces.size();) {
-        size_t n = 1, size = pieces[i].size;
-        while (i + n < pieces.size() && size + pieces[i + n].size <= chainSize) size += pieces[i + n++].size;
-        const auto chain = std::span(pieces).subspan(i, n);
-        if (s.level == Level::Fast) {  // fast mode does not look for distant repeats, so there every chunk stands alone
-            std::vector<Bytes> chunks(n);
-            inParallel(n, s.threads, [&](size_t k) { encodeChain(in, chain.subspan(k, 1), s, chunks[k]); });
-            for (const Bytes& chunk : chunks) append(out, chunk);
-        } else {
-            encodeChain(in, chain, s, out);
+    Bytes out;
+    out.reserve(std::transform_reduce(packed.begin(), packed.end(), size_t{0}, std::plus{}, [](const Bytes& part) { return part.size(); }));
+    for (const Bytes& part : packed) append(out, part);
+    return out;
+}
+
+// Packs data of any size block by block, so it does not have to fit in memory.
+//   get(place, size)  returns a View of this part of the data, valid until the next call
+//   write(view)       takes the next bytes of the result
+inline void encode(std::uint64_t size, auto&& get, Settings s, auto&& write) {
+    if (s.chunk == 0) s.chunk = defaultChunk(s.level);
+    const std::uint64_t block = std::clamp<size_t>(s.block, s.chunk, maxBlock) / border * border;
+    Bytes header(magic.begin(), magic.end());
+    put(header, s.archive ? Folder : Plain, 1);
+    put(header, size, 8);
+    write(View(header));
+    const std::vector<std::uint64_t> files = std::move(s.files);
+    for (std::uint64_t start = 0; start < size; start += block) {
+        const std::uint64_t end = std::min(size, start + block);
+        s.files.clear();
+        if (!files.empty()) {
+            s.files.push_back(0);
+            for (auto file = std::ranges::upper_bound(files, start); file != files.end() && *file < end; ++file) s.files.push_back(*file - start);
         }
-        i += n;
+        write(View(encodeBlock(get(start, static_cast<size_t>(end - start)), s)));
     }
+}
+
+inline Bytes encode(View in, const Settings& s) {
+    Bytes out;
+    encode(in.size(), [&](std::uint64_t place, size_t size) { return in.subspan(static_cast<size_t>(place), size); }, s, [&](View part) { append(out, part); });
     return out;
 }
 

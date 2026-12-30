@@ -53,6 +53,7 @@ constexpr std::string_view magic = "qoc";
 constexpr size_t headerSize = 12, chunkHeaderSize = 18;
 constexpr size_t maxUnit = 255;
 constexpr size_t maxChunk = 64u << 20;
+constexpr size_t maxBlock = 256u << 20;  // a chain of linked chunks holds at most this much data, so that unpacking never needs more memory
 
 enum Tag : Byte { Data = 0b00'000000, Copy2 = 0b010'00000, Diff = 0b011'00000, Copy = 0b1'0000000 };
 
@@ -500,77 +501,70 @@ inline bool isEncrypted(View in) {
     return in.size() >= encryptedHeaderSize && std::equal(magic.begin(), magic.end(), in.begin()) && in[magic.size()] == Encrypted;
 }
 
-// Does the data start like an unencrypted QOC file: the characters "qoc" and a known kind?
-inline bool hasHeader(View in) {
-    return in.size() >= headerSize && std::equal(magic.begin(), magic.end(), in.begin()) && in[magic.size()] <= Folder;
-}
-
-// Is this a whole QOC file or only its beginning? Files of other kinds count as whole.
-inline bool isWhole(View in) {
-    const size_t start = std::min(in.size(), magic.size());
-    if (start == magic.size() && in.size() > start && std::equal(magic.begin(), magic.end(), in.begin()) && in[start] == Encrypted)
-        return isEncrypted(in) && in.size() >= encryptedSize(Reader(in.subspan(4)).number(8));
-    if (in.size() >= headerSize ? !hasHeader(in) : !std::equal(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(start), magic.begin())) return true;
-    Reader reader(in);
-    reader.take(magic.size() + 1);
-    const std::uint64_t size = reader.number(8);
-    for (std::uint64_t done = 0; done < size && !reader.failed;) {
-        const size_t bytes = reader.number(4), chunk = reader.number(4);
-        reader.take(chunkHeaderSize - 8);
-        reader.take(bytes);
-        if (chunk == 0 && !reader.failed) return true;  // damaged, not cut off: open() reports the error
-        done += chunk;
-    }
-    return !reader.failed;
-}
-
 // An open QOC file: the header and a list of its chunks, still packed.
 struct File {
     struct Chunk {
         std::uint64_t start;  // where it starts in the data
         size_t size;          // how much data it holds
         std::uint32_t sum;
+        size_t chain;         // the number of the first chunk of its chain; only chunks from there on are needed to unpack this one
         ChunkSettings settings;
         View content;
     };
     bool archive = false;  // the data is a folder, see qoc_archive.hpp
     std::uint64_t size = 0;  // after unpacking
     std::vector<Chunk> chunks;
+    std::uint64_t known() const { return chunks.empty() ? 0 : chunks.back().start + chunks.back().size; }  // this much is in `chunks`
 };
 
-inline std::expected<File, std::string_view> open(View in) {
-    if (in.size() < headerSize || !std::equal(magic.begin(), magic.end(), in.begin())) return std::unexpected("this is not a QOC file");
-    if (in[magic.size()] == Encrypted) return std::unexpected("the file is encrypted with a password");
-    if (!hasHeader(in)) return std::unexpected("the file was made by another version of QOC or is damaged (kind)");
+// Reads the header of the next chunk and adds the chunk to the file, without its content. Returns the size of
+// the content in the file, or 0 if the header makes no sense.
+inline size_t readChunkHeader(Reader& reader, File& file) {
+    const size_t bytes = reader.number(4), size = reader.number(4);
+    const auto sum = static_cast<std::uint32_t>(reader.number(4));
+    ChunkSettings c;
+    c.unit = reader.byte();
+    const size_t filter = reader.byte();
+    c.filter = static_cast<Filter>(filter);
+    c.phase = reader.byte();
+    const size_t flags = reader.byte();
+    c.linked = flags & 1;
+    c.splitFresh = flags & 2;
+    c.step = reader.number(2);
+    const bool unitByte = c.filter == Filter::UnitByte || c.filter == Filter::UnitByteStep;
+    const bool phaseOk = unitByte ? (c.unit == 3 || c.unit == 4) && c.phase < c.unit : c.filter == Filter::Predict16 ? c.phase < 2 && c.step % 2 == 0 : c.filter == Filter::Parts || c.phase == 0;
+    if (reader.failed || bytes == 0 || bytes > size || size > maxChunk || size > file.size - file.known() || c.unit == 0 || filter > 7 || flags > 3 || !phaseOk || (c.linked && file.chunks.empty()) || c.step == 0) return 0;
+    const size_t chain = c.linked ? file.chunks.back().chain : file.chunks.size();
+    if (c.linked && file.known() + size - file.chunks[chain].start > maxBlock) return 0;
+    file.chunks.push_back({file.known(), size, sum, chain, c, {}});
+    return bytes;
+}
 
+// Reads the header of the file, without the chunks.
+inline std::expected<File, std::string_view> openHeader(View in) {
+    if (in.size() < headerSize || !std::equal(magic.begin(), magic.end(), in.begin())) return std::unexpected("this is not a QOC file");
     Reader reader(in.subspan(magic.size()));
-    File file;
     const size_t content = reader.byte();
-    if (content > Folder) return std::unexpected("this is not a QOC file");
+    if (content == Encrypted) return std::unexpected("the file is encrypted with a password");
+    if (content > Encrypted) return std::unexpected("the file was made by another version of QOC or is damaged (kind)");
+    File file;
     file.archive = content == Folder;
     file.size = reader.number(8);
+    return file;
+}
 
-    std::uint64_t start = 0;
-    while (reader.left() > 0 && !reader.failed) {
-        const size_t bytes = reader.number(4), chunkSize = reader.number(4);
-        const auto sum = static_cast<std::uint32_t>(reader.number(4));
-        ChunkSettings c;
-        c.unit = reader.byte();
-        const size_t filter = reader.byte();
-        c.filter = static_cast<Filter>(filter);
-        c.phase = reader.byte();
-        const size_t flags = reader.byte();
-        c.linked = flags & 1;
-        c.splitFresh = flags & 2;
-        c.step = reader.number(2);
-        const bool unitByte = c.filter == Filter::UnitByte || c.filter == Filter::UnitByteStep;
-        const bool phaseOk = unitByte ? (c.unit == 3 || c.unit == 4) && c.phase < c.unit : c.filter == Filter::Predict16 ? c.phase < 2 && c.step % 2 == 0 : c.filter == Filter::Parts || c.phase == 0;
-        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 7 || flags > 3 || !phaseOk || (c.linked && file.chunks.empty()) || c.step == 0) return std::unexpected("the file is damaged (chunk header)");
-        file.chunks.push_back({start, chunkSize, sum, c, reader.take(bytes)});
-        start += chunkSize;
+inline std::expected<File, std::string_view> open(View in) {
+    std::expected<File, std::string_view> file = openHeader(in);
+    if (!file) return file;
+    Reader reader(in.subspan(headerSize));
+    while (file->known() < file->size) {
+        const bool cutOff = reader.left() < chunkHeaderSize;
+        const size_t bytes = readChunkHeader(reader, *file);
+        if (cutOff || (bytes > 0 && bytes > reader.left())) return std::unexpected("the file is cut off");
+        if (bytes == 0) return std::unexpected("the file is damaged (chunk header)");
+        file->chunks.back().content = reader.take(bytes);
     }
-    if (reader.failed) return std::unexpected("the file is cut off");
-    if (start != file.size) return std::unexpected("the file is cut off or damaged (size of the data)");
+    if (reader.left() > 0) return std::unexpected("the file is damaged (size of the data)");
     return file;
 }
 
@@ -579,18 +573,12 @@ inline size_t chunkAt(const File& file, std::uint64_t place) {
     return static_cast<size_t>(std::ranges::upper_bound(file.chunks, place, {}, &File::Chunk::start) - file.chunks.begin()) - 1;
 }
 
-// The first chunk needed to unpack chunk number i: a linked chunk needs the earlier ones.
-inline size_t chainStart(const File& file, size_t i) {
-    while (file.chunks[i].settings.linked) --i;
-    return i;
-}
-
 // Unpacks `length` bytes of data starting at `begin`. Only touches the chunks that hold them
 // and earlier ones of the same chain.
 inline std::expected<Bytes, std::string_view> decodeRange(const File& file, std::uint64_t begin, std::uint64_t length, unsigned threads = 0) {
     if (begin > file.size || length > file.size - begin) return std::unexpected("the file is damaged (a place outside the data)");
     if (length == 0) return Bytes{};
-    const size_t first = chainStart(file, chunkAt(file, begin)), last = chunkAt(file, begin + length - 1);
+    const size_t first = file.chunks[chunkAt(file, begin)].chain, last = chunkAt(file, begin + length - 1);
     const std::uint64_t start = file.chunks[first].start;
 
     Bytes out(file.chunks[last].start + file.chunks[last].size - start);
@@ -603,7 +591,7 @@ inline std::expected<Bytes, std::string_view> decodeRange(const File& file, std:
     Progress progress(count);
     inParallel(count, threads, [&](size_t i) {
         const File::Chunk& chunk = file.chunks[first + i];
-        const size_t chain = chainStart(file, first + i) - first;
+        const size_t chain = chunk.chain - first;
         const auto needEarlier = [&](size_t farther, size_t nearer) {
             const std::uint64_t from = chunk.start - farther, to = chunk.start - nearer;
             for (size_t k = i; k-- > chain;) {

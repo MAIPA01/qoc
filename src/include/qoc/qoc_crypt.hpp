@@ -36,7 +36,7 @@
 #endif
 #endif
 
-#include <qoc/qoc_encode.hpp>
+#include <qoc/qoc_disk.hpp>
 
 namespace qoc {
 
@@ -104,46 +104,130 @@ private:
     std::array<Byte, 32> key_{};
 };
 
-inline Bytes encrypt(View file, const Secret& password, unsigned threads = 0, KeyCost cost = {}) {
-    std::array<Byte, saltSize> salt;
-    fillRandom(salt);
-    Bytes out(magic.begin(), magic.end());
-    put(out, Encrypted, 1);
-    put(out, file.size(), 8);
-    append(out, salt);
-    put(out, cost.memory, 4);
-    put(out, cost.passes, 4);
-    const Cipher cipher(out, password);
+inline size_t cryptParts(std::uint64_t size) { return static_cast<size_t>((size + cryptPart - 1) / cryptPart); }
 
-    const size_t parts = (file.size() + cryptPart - 1) / cryptPart;
-    out.resize(static_cast<size_t>(encryptedSize(file.size())));
-    inParallel(parts, threads, [&](size_t i) {
-        const View part = file.subspan(i * cryptPart, std::min(cryptPart, file.size() - i * cryptPart));
-        cipher.lock(i, i + 1 == parts, part, std::span(out).subspan(encryptedHeaderSize + i * (cryptPart + sealSize), part.size() + sealSize));
-    });
-    return out;
-}
-
-inline std::expected<Bytes, std::string_view> decrypt(View in, const Secret& password, unsigned threads = 0) {
-    if (!isEncrypted(in)) return std::unexpected("the file is not encrypted");
-    Reader reader(in.subspan(4));
+// The size of the file inside, read from the header of an encrypted file. Rejects a header that makes no sense.
+inline std::uint64_t readCryptHeader(View header) {
+    if (!isEncrypted(header)) fail("the file is not encrypted");
+    Reader reader(header.subspan(4));
     const std::uint64_t size = reader.number(8);
     reader.take(saltSize);
     const std::uint64_t memory = reader.number(4), passes = reader.number(4);
-    if (size > in.size() || encryptedSize(size) != in.size()) return std::unexpected("the file is cut off or damaged");
-    if (memory < 8 || memory > maxKeyCost.memory || passes < 1 || passes > maxKeyCost.passes) return std::unexpected("the file is damaged (cost of the key)");
-
-    const Cipher cipher(in.first(encryptedHeaderSize), password);
-    Bytes out(static_cast<size_t>(size));
-    std::atomic<bool> ok = true;
-    const size_t parts = (out.size() + cryptPart - 1) / cryptPart;
-    inParallel(parts, threads, [&](size_t i) {
-        const auto part = std::span(out).subspan(i * cryptPart, std::min(cryptPart, out.size() - i * cryptPart));
-        if (!cipher.unlock(i, i + 1 == parts, in.subspan(encryptedHeaderSize + i * (cryptPart + sealSize), part.size() + sealSize), part)) ok = false;
-    });
-    // We do not know which one is true, because both cases look the same from outside.
-    if (!ok) return std::unexpected("wrong password, or the file was changed");
-    return out;
+    if (size == 0 || size > ~std::uint64_t{0} / 2) fail("the file is damaged (its size)");
+    if (memory < 8 || memory > maxKeyCost.memory || passes < 1 || passes > maxKeyCost.passes) fail("the file is damaged (cost of the key)");
+    return size;
 }
+
+inline Bytes makeCryptHeader(KeyCost cost) {
+    std::array<Byte, saltSize> salt;
+    fillRandom(salt);
+    Bytes header(magic.begin(), magic.end());
+    put(header, Encrypted, 1);
+    put(header, 0, 8);  // the size of the file inside; EncryptedSink writes it in the end
+    append(header, salt);
+    put(header, cost.memory, 4);
+    put(header, cost.passes, 4);
+    return header;
+}
+
+// Encrypts everything written to it and passes it on.
+class EncryptedSink : public Sink {
+public:
+    EncryptedSink(DiskSink& to, const Secret& password, unsigned threads = 0, KeyCost cost = {}) : EncryptedSink(to, password, threads, makeCryptHeader(cost)) {}
+
+    void write(View data) override {
+        append(waiting_, data);
+        // The last part is encrypted differently, and we do not know yet which one it is, so we always keep one.
+        if (waiting_.size() > cryptPart) lock((waiting_.size() - 1) / cryptPart, false);
+    }
+    void finish() override {
+        lock(1, true);
+        to_.finish();
+        Bytes size;
+        put(size, written_, 8);
+        to_.change(4, size);
+    }
+    std::uint64_t written() const override { return to_.written(); }
+
+private:
+    EncryptedSink(DiskSink& to, const Secret& password, unsigned threads, const Bytes& header) : to_(to), cipher_(header, password), threads_(threads) { to.write(header); }
+
+    void lock(size_t count, bool last) {
+        const size_t size = std::min(waiting_.size(), count * cryptPart);
+        Bytes out(size + count * sealSize);
+        inParallel(count, threads_, [&](size_t i) {
+            const View part = View(waiting_).subspan(i * cryptPart, std::min(cryptPart, size - i * cryptPart));
+            cipher_.lock(part_ + i, last, part, std::span(out).subspan(i * (cryptPart + sealSize), part.size() + sealSize));
+        });
+        to_.write(out);
+        part_ += count;
+        written_ += size;
+        waiting_.erase(waiting_.begin(), waiting_.begin() + static_cast<std::ptrdiff_t>(size));
+    }
+
+    DiskSink& to_;
+    Cipher cipher_;
+    unsigned threads_;
+    Bytes waiting_;
+    size_t part_ = 0;  // the number of the next part
+    std::uint64_t written_ = 0;  // without the header and seals
+};
+
+// Decrypts another source. No byte is given away before its part has been checked.
+class DecryptedSource : public Source {
+public:
+    DecryptedSource(Source& from, const Secret& password, unsigned threads = 0) : DecryptedSource(from, password, threads, from.read(0, encryptedHeaderSize)) {}
+
+    using Source::read;
+    void read(std::uint64_t place, std::span<Byte> out) override {
+        if (place > size_ || out.size() > size_ - place) fail("the file is cut off");
+        if (out.empty()) return;
+        const size_t first = static_cast<size_t>(place / cryptPart), last = static_cast<size_t>((place + out.size() - 1) / cryptPart);
+        if (first == last) return copyTo(out, place - std::uint64_t{first} * cryptPart, onePart(first));
+        const std::uint64_t begin = std::uint64_t{first} * cryptPart;
+        const size_t size = static_cast<size_t>(std::min<std::uint64_t>(size_ - begin, std::uint64_t{last - first + 1} * cryptPart));
+        copyTo(out, place - begin, unlock(first, last - first + 1, size));
+    }
+    bool endsAt(std::uint64_t place) override { return place == size_; }
+
+private:
+    DecryptedSource(Source& from, const Secret& password, unsigned threads, const Bytes& header)
+        : from_(from), size_(readCryptHeader(header)), parts_(cryptParts(size_)), cipher_(header, password), threads_(threads) {
+        // The last part is marked, so if it is right, then the size is right too and nobody has cut off the end.
+        onePart(parts_ - 1);
+        if (!from.endsAt(encryptedSize(size_))) fail("the file is damaged (size of the data)");
+    }
+
+    static void copyTo(std::span<Byte> out, std::uint64_t place, const Bytes& data) { std::ranges::copy(View(data).subspan(static_cast<size_t>(place), out.size()), out.begin()); }
+
+    // Small reads usually hit the same part several times, so we remember it.
+    const Bytes& onePart(size_t number) {
+        if (number != knownNumber_) {
+            known_ = unlock(number, 1, static_cast<size_t>(std::min<std::uint64_t>(cryptPart, size_ - std::uint64_t{number} * cryptPart)));
+            knownNumber_ = number;
+        }
+        return known_;
+    }
+    Bytes unlock(size_t first, size_t count, size_t size) {
+        const Bytes locked = from_.read(encryptedHeaderSize + std::uint64_t{first} * (cryptPart + sealSize), size + count * sealSize);
+        Bytes out(size);
+        std::atomic<bool> ok = true;
+        inParallel(count, threads_, [&](size_t i) {
+            const auto part = std::span(out).subspan(i * cryptPart, std::min(cryptPart, size - i * cryptPart));
+            if (!cipher_.unlock(first + i, first + i + 1 == parts_, View(locked).subspan(i * (cryptPart + sealSize), part.size() + sealSize), part)) ok = false;
+        });
+        // We do not know which one is true, because both cases look the same from outside.
+        if (!ok) fail("wrong password, or the file was changed");
+        return out;
+    }
+
+    Source& from_;
+    std::uint64_t size_;
+    size_t parts_;
+    Cipher cipher_;
+    unsigned threads_;
+    Bytes known_;
+    size_t knownNumber_ = ~size_t{0};
+};
 
 }  // namespace qoc

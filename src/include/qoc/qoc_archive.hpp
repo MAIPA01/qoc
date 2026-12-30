@@ -53,8 +53,17 @@ inline Bytes readFile(const fs::path& name) {
     return data;
 }
 
-inline void writeFile(const fs::path& name, View data) {
-    std::ofstream file(name, std::ios::binary);
+// Fills `out` with the bytes of a file from `place` on.
+inline void readFrom(const fs::path& name, std::uint64_t place, std::span<Byte> out) {
+    std::ifstream file(name, std::ios::binary);
+    file.seekg(static_cast<std::streamoff>(place));
+    file.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    if (!file) fail("cannot read: " + toText(name));
+}
+
+// `more`: add to the end of a file that already exists.
+inline void writeFile(const fs::path& name, View data, bool more = false) {
+    std::ofstream file(name, more ? std::ios::binary | std::ios::app : std::ios::binary);
     file.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
     file.close();
     if (!file) fail("cannot write: " + toText(name));
@@ -115,21 +124,70 @@ constexpr std::uint64_t fileAlign = 48;
 constexpr std::uint64_t entrySize = 19;  // bytes of an entry in the list, without its path
 constexpr std::uint64_t aligned(std::uint64_t position) { return (position + fileAlign - 1) / fileAlign * fileAlign; }
 
-// Turns a folder into data to pack. `leaveOut` tells which files not to take.
-// Links and special files are not packed, only counted in `skipped`.
-Bytes packFolder(const fs::path& folder, auto&& leaveOut, size_t& skipped) {
+// Calls job(i) on many threads. An exception must not leave a thread, so we carry it over here.
+void inParallelOrFail(size_t count, unsigned threads, auto&& job) {
+    std::mutex lock;
+    std::exception_ptr error;
+    inParallel(count, threads, [&](size_t i) {
+        try {
+            job(i);
+        } catch (...) {
+            const std::lock_guard guard(lock);
+            if (!error) error = std::current_exception();
+        }
+    });
+    if (error) std::rethrow_exception(error);
+}
+
+// A folder as data to pack. Only the list is in memory, the contents of files are read when needed.
+struct FolderData {
+    Bytes list;
+    std::vector<Entry> entries;
+    std::vector<fs::path> names;  // where each entry lies on the disk
+    std::uint64_t size = 0;
+    size_t skipped = 0;  // links and special files, which we do not pack
+
+    // Fills `out` with the data from `place` on.
+    void read(std::uint64_t place, std::span<Byte> out, unsigned threads = 0) const {
+        const std::uint64_t end = place + out.size();
+        std::ranges::fill(out, Byte{0});  // gaps between files
+        if (place < list.size()) std::ranges::copy(View(list).subspan(place, std::min<std::uint64_t>(list.size() - place, out.size())), out.begin());
+        const auto first = std::ranges::partition_point(entries, [&](const Entry& entry) { return entry.start + entry.size <= place; });
+        const auto last = std::ranges::partition_point(entries, [&](const Entry& entry) { return entry.start < end; });
+        if (first >= last) return;
+        inParallelOrFail(static_cast<size_t>(last - first), threads, [&](size_t i) {
+            const Entry& entry = first[static_cast<std::ptrdiff_t>(i)];
+            if (entry.size == 0) return;
+            const fs::path& name = names[static_cast<size_t>(&entry - entries.data())];
+            const std::uint64_t from = std::max(place, entry.start), to = std::min(end, entry.start + entry.size);
+            if (fs::file_size(name) != entry.size) fail("the file changed while it was being packed: " + entry.path);
+            readFrom(name, from - entry.start, out.subspan(from - place, to - from));
+        });
+    }
+
+    // For Settings::files: where the list and each file start.
+    std::vector<std::uint64_t> starts() const {
+        std::vector<std::uint64_t> result{0};
+        for (const Entry& entry : entries) if (entry.size > 0) result.push_back(entry.start);
+        return result;
+    }
+};
+
+// Finds all files of a folder. `leaveOut` tells which ones not to take.
+FolderData scanFolder(const fs::path& folder, auto&& leaveOut) {
     fs::path root = fs::absolute(folder).lexically_normal();
     if (!root.has_filename()) root = root.parent_path();  // "photos/" and "photos" are the same
     const std::string top = root.has_filename() ? toText(root.filename()) + "/" : "";
 
-    std::vector<Entry> entries;
+    FolderData data;
+    std::vector<Entry>& entries = data.entries;
     if (!top.empty()) entries.push_back({top, 0, readTime(root), false});
     for (const fs::directory_entry& item : fs::recursive_directory_iterator(root)) {
         const std::string path = top + toText(item.path().lexically_relative(root));
         if (path.size() > 65000) fail("path too long: " + path);
-        if (item.is_symlink()) ++skipped;
+        if (item.is_symlink()) ++data.skipped;
         else if (item.is_directory()) entries.push_back({path + "/", 0, readTime(item.path()), false});
-        else if (!item.is_regular_file()) ++skipped;
+        else if (!item.is_regular_file()) ++data.skipped;
         else if (!leaveOut(item.path())) entries.push_back({path, item.file_size(), readTime(item.path()), isProgram(item.path())});
     }
     // First the folders, then files by extension: similar files lie side by side and pack better.
@@ -137,25 +195,20 @@ Bytes packFolder(const fs::path& folder, auto&& leaveOut, size_t& skipped) {
         return std::tuple(!entry.isFolder(), toPath(entry.path).extension(), entry.path);
     });
 
-    std::uint64_t listSize = 12, contentSize = 0;
-    for (const Entry& entry : entries) listSize += entrySize + entry.path.size(), contentSize += entry.size + fileAlign;
-    Bytes data;
-    data.reserve(listSize + contentSize);
-    put(data, listSize, 8);
-    put(data, entries.size(), 4);
-    for (const Entry& entry : entries) {
-        put(data, entry.size, 8);
-        put(data, static_cast<std::uint64_t>(entry.time), 8);
-        put(data, entry.program, 1);
-        put(data, entry.path.size(), 2);
-        data.insert(data.end(), entry.path.begin(), entry.path.end());
-    }
-    for (const Entry& entry : entries) {
-        if (entry.isFolder()) continue;
-        data.resize(aligned(data.size()), 0);
-        const Bytes content = readFile(root / toPath(std::string_view(entry.path).substr(top.size())));
-        if (content.size() != entry.size) fail("the file changed while it was being packed: " + entry.path);
-        append(data, content);
+    data.size = 12;
+    for (const Entry& entry : entries) data.size += entrySize + entry.path.size();
+    put(data.list, data.size, 8);
+    put(data.list, entries.size(), 4);
+    for (Entry& entry : entries) {
+        put(data.list, entry.size, 8);
+        put(data.list, static_cast<std::uint64_t>(entry.time), 8);
+        put(data.list, entry.program, 1);
+        put(data.list, entry.path.size(), 2);
+        data.list.insert(data.list.end(), entry.path.begin(), entry.path.end());
+        if (!entry.isFolder()) data.size = aligned(data.size);
+        entry.start = data.size;
+        data.size += entry.size;
+        data.names.push_back(root / toPath(std::string_view(entry.path).substr(top.size())));
     }
     return data;
 }
@@ -186,21 +239,19 @@ inline std::vector<Entry> parseList(View list, std::uint64_t size) {
     return entries;
 }
 
-// Reads only the list of files, that is unpacks just the beginning of the archive.
-inline std::vector<Entry> readList(const File& file, unsigned threads = 0) {
-    Bytes data = orFail(decodeRange(file, 0, file.chunks.empty() ? 0 : file.chunks[0].size, threads));
-    const std::uint64_t listSize = Reader(data).number(8);
-    if (data.size() < 8 || listSize < 12 || listSize > file.size) fail("the archive is damaged (list of files)");
-    if (listSize > data.size()) data = orFail(decodeRange(file, 0, listSize, threads));
-    return parseList(View(data).first(listSize), file.size);
-}
+// Packed data ready to be unpacked in any order: File in memory, or DiskFile from qoc_disk.hpp, which has these too:
+inline const File& chunksOf(const File& file) { return file; }
+inline Bytes unpack(const File& file, std::uint64_t begin, std::uint64_t length, unsigned threads) { return orFail(decodeRange(file, begin, length, threads)); }
 
-// For Settings::files: where the list and each file start in the data made by packFolder.
-inline std::vector<size_t> fileStarts(View data) {
-    std::vector<size_t> starts{0};
-    for (const Entry& entry : parseList(data.first(Reader(data).number(8)), data.size()))
-        if (entry.size > 0) starts.push_back(static_cast<size_t>(entry.start));
-    return starts;
+// Reads only the list of files, that is unpacks just the beginning of the archive.
+std::vector<Entry> readList(const auto& archive, unsigned threads = 0) {
+    const File& file = chunksOf(archive);
+    if (file.size < 12) fail("the archive is damaged (list of files)");
+    Bytes data = unpack(archive, 0, std::max<std::uint64_t>(12, std::min<std::uint64_t>(file.size, file.chunks[0].size)), threads);
+    const std::uint64_t listSize = Reader(data).number(8);
+    if (listSize < 12 || listSize > file.size) fail("the archive is damaged (list of files)");
+    if (listSize > data.size()) data = unpack(archive, 0, listSize, threads);
+    return parseList(View(data).first(listSize), file.size);
 }
 
 // An archive from a stranger must not write outside the chosen folder, for example to "../../password.txt".
@@ -213,10 +264,40 @@ inline bool isSafe(std::string_view text) {
     return !path.has_root_path() && std::ranges::none_of(path, [](const fs::path& part) { return part == ".."; });
 }
 
+// Parts of the data to unpack one after another, so that only one of them is in memory.
+struct Window {
+    std::uint64_t begin, end;
+};
+
+// Divides the `needed` parts of the data (in order) into windows. A chain of chunks is never divided, because its
+// end cannot be unpacked without its beginning. Chains with nothing needed are skipped. A window has at most `most`
+// bytes or one longer chain.
+inline std::vector<Window> chooseWindows(const File& file, std::span<const Window> needed, std::uint64_t most = 128u << 20) {
+    std::vector<Window> windows;
+    std::uint64_t start = 0;     // where the first chain of the last window starts
+    std::uint64_t reached = ~std::uint64_t{0};  // and where its last chain ends
+    for (size_t i = 0, next; i < file.chunks.size() && !needed.empty(); i = next) {
+        for (next = i + 1; next < file.chunks.size() && file.chunks[next].chain == i;) ++next;
+        const std::uint64_t begin = file.chunks[i].start, end = file.chunks[next - 1].start + file.chunks[next - 1].size;
+        while (!needed.empty() && needed.front().end <= begin) needed = needed.subspan(1);
+        if (needed.empty() || needed.front().begin >= end) continue;
+        const std::uint64_t from = std::max(begin, needed.front().begin);
+        std::uint64_t to = from;
+        for (const Window& part : needed) {
+            if (part.begin >= end) break;
+            to = std::min(end, part.end);
+        }
+        if (reached == begin && end - start <= most) windows.back().end = to;
+        else windows.push_back({from, to}), start = begin;
+        reached = end;
+    }
+    return windows;
+}
+
 // Extracts files to the folder `target` and returns their number. `wanted` holds paths of files or
 // subfolders; empty means everything. Existing files are not overwritten.
-inline size_t extract(const File& file, const fs::path& target, const std::vector<std::string>& wanted, unsigned threads = 0) {
-    std::vector<Entry> entries = readList(file, threads);
+size_t extract(const auto& archive, const fs::path& target, const std::vector<std::string>& wanted, unsigned threads = 0) {
+    std::vector<Entry> entries = readList(archive, threads);
     if (!wanted.empty()) {
         std::vector<bool> chosen(entries.size());
         for (std::string name : wanted) {
@@ -237,52 +318,49 @@ inline size_t extract(const File& file, const fs::path& target, const std::vecto
         if (!isSafe(entry.path)) fail("unsafe path in the archive: " + entry.path);
         if (!entry.isFolder() && fs::exists(fs::symlink_status(target / toPath(entry.path)))) fail("the file already exists and will not be overwritten: " + toText(target / toPath(entry.path)));
     }
-    if (entries.empty()) return 0;
 
-    // Files that lie side by side or in the same chain of chunks are unpacked together, and what is between
-    // distant ones is skipped.
-    struct Part {
-        std::uint64_t begin, end;
-        Bytes data;
-    };
-    std::vector<Part> parts;
-    std::vector<size_t> partOf(entries.size());
-    for (size_t i = 0; i < entries.size(); ++i) {
-        const Entry& entry = entries[i];
-        if (entry.isFolder()) continue;
-        if (parts.empty() || file.chunks[chainStart(file, chunkAt(file, entry.start))].start > aligned(parts.back().end)) parts.push_back({entry.start, entry.start, {}});
-        parts.back().end = entry.start + entry.size;
-        partOf[i] = parts.size() - 1;
-    }
-    for (Part& part : parts) part.data = orFail(decodeRange(file, part.begin, part.end - part.begin, threads));
-
-    // First all folders, then files on many threads, because creating each new file takes the system a while.
+    // First all folders and empty files. Then we unpack the rest window by window.
     std::set<fs::path> folders;
     for (const Entry& entry : entries) {
         const fs::path path = target / toPath(entry.path);
         folders.insert(entry.isFolder() ? path : path.parent_path());
     }
-    for (const fs::path& folder : folders) fs::create_directories(folder);
+    auto finish = [&](const Entry& entry) {
+        const fs::path path = target / toPath(entry.path);
+        if (entry.program) makeProgram(path);
+        writeTime(path, entry.time);
+    };
+    auto createAll = [&] {
+        for (const fs::path& folder : folders) fs::create_directories(folder);
+        for (const Entry& entry : entries) if (!entry.isFolder() && entry.size == 0) writeFile(target / toPath(entry.path), {}), finish(entry);
+    };
+    const size_t files = static_cast<size_t>(std::ranges::count_if(entries, [](const Entry& entry) { return !entry.isFolder(); }));
+    std::vector<Entry> full;
+    std::ranges::copy_if(entries, std::back_inserter(full), [](const Entry& entry) { return entry.size > 0; });
+    std::vector<Window> needed;
+    for (const Entry& entry : full) needed.push_back({entry.start, entry.start + entry.size});
 
-    std::atomic<size_t> files = 0;
-    std::mutex lock;
-    std::exception_ptr error;  // an exception must not leave a thread, so we carry it over here
-    inParallel(entries.size(), threads, [&](size_t i) {
-        const Entry& entry = entries[i];
-        if (entry.isFolder()) return;
+    bool created = false;
+    for (const Window& window : chooseWindows(chunksOf(archive), needed)) {
+        const auto first = std::ranges::partition_point(full, [&](const Entry& entry) { return entry.start + entry.size <= window.begin; });
+        const auto last = std::ranges::partition_point(full, [&](const Entry& entry) { return entry.start < window.end; });
         try {
-            const fs::path path = target / toPath(entry.path);
-            const Part& part = parts[partOf[i]];
-            writeFile(path, View(part.data).subspan(entry.start - part.begin, entry.size));
-            if (entry.program) makeProgram(path);
-            writeTime(path, entry.time);
-            ++files;
-        } catch (...) {
-            const std::lock_guard guard(lock);
-            if (!error) error = std::current_exception();
+            const Bytes data = unpack(archive, window.begin, window.end - window.begin, threads);
+            if (!std::exchange(created, true)) createAll();
+            // On many threads, because creating each new file takes the system a while.
+            inParallelOrFail(static_cast<size_t>(last - first), threads, [&](size_t i) {
+                const Entry& entry = first[static_cast<std::ptrdiff_t>(i)];
+                const std::uint64_t from = std::max(window.begin, entry.start), to = std::min(window.end, entry.start + entry.size);
+                writeFile(target / toPath(entry.path), View(data).subspan(from - window.begin, to - from), from > entry.start);
+                if (to == entry.start + entry.size) finish(entry);
+            });
+        } catch (...) {  // a file without its end is worse than none
+            std::error_code ignored;
+            if (first != last && first->start < window.begin) fs::remove(target / toPath(first->path), ignored);
+            throw;
         }
-    });
-    if (error) std::rethrow_exception(error);
+    }
+    if (!created) createAll();
     return files;
 }
 
