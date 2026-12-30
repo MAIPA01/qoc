@@ -4,12 +4,14 @@
     python tests/bench.py testdata.qoc        test data from an archive (unpacked next to it)
     python tests/bench.py FOLDER              every file and folder inside becomes one row
     python tests/bench.py testdata.qoc matplotlib skimage      compare with zstd and RAR only on these
+    python tests/bench.py testdata.qoc --one-file              only: how long does it take to get one file out of a folder?
+                                                               (written to bench-one-file.md)
 
 Build first: cmake --preset release && cmake --build --preset release
 zstd and RAR are optional: install zstd, tar and WinRAR/rar to have their columns too.
-Only the standard library of Python 3.8 or newer is needed. It takes about 5 to 15 minutes.
+Only the standard library of Python 3.8 or newer is needed. It takes about 10 to 20 minutes.
 """
-import filecmp, glob, os, platform, shutil, subprocess, sys, tarfile, time
+import filecmp, glob, os, platform, random, shutil, subprocess, sys, tarfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = '.exe' if os.name == 'nt' else ''
@@ -117,6 +119,76 @@ def columns(source):
                                                          lambda p, o: run(RAR, 'x', '-idq', '-o+', p, o + os.sep), 1)
 
 
+def one_file(source):
+    """Rows of a table: how long it takes to get one file out of a packed folder. Whole programs, with the disk."""
+    name, parent, out = os.path.basename(source), os.path.dirname(source), os.path.join(WORK, 'one')
+    files = sorted(os.path.relpath(os.path.join(d, f), parent) for d, _, names in os.walk(source) for f in names)
+    files = [f for f in files if size_of(os.path.join(parent, f))]
+    files = random.Random(1).sample(files, min(20, len(files)))  # always the same ones
+    # After the wanted file tar has to stop. Without this option it would read on to the end of the archive.
+    once = []
+    if TAR:
+        version = subprocess.run([TAR, '--version'], stdout=subprocess.PIPE).stdout
+        once = ['-q'] if b'bsdtar' in version else ['--occurrence=1']
+
+    def pack_tar(p):
+        with tarfile.open(p, 'w') as archive:
+            archive.add(source, name)
+
+    def pack_zstd(*options):
+        def pack(p):
+            pack_tar(p + '.tar')
+            run(ZSTD, *options, '-T0', '-q', '-f', p + '.tar', '-o', p)
+        return pack
+
+    def from_zstd(p, f):
+        first = subprocess.Popen([ZSTD, '-d', '--long=27', '-q', '-c', p], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        second = subprocess.Popen([TAR, '-x', *once, '-f', '-', f.replace(os.sep, '/')], stdin=first.stdout, cwd=out)
+        first.stdout.close()
+        failed = second.wait()
+        first.wait()  # it may complain that tar did not want the rest
+        if failed:
+            raise RuntimeError('tar did not find the file')
+
+    ways = [(f'qoc {title}', lambda p, options=options: run(QOC, 'c', source, p, *options), lambda p, f: run(QOC, 'd', p, out, '-f', f.replace(os.sep, '/')))
+            for title, options in (('fast', ['-m', 'fast']), ('high', ['-m', 'high']), ('ultra', ['-m', 'ultra']), ('fast --single', ['-m', 'fast', '-s']),
+                                   ('high --single', ['-m', 'high', '-s']), ('ultra --single', ['-m', 'ultra', '-s']))]
+    if RAR:
+        ways += [(title, lambda p, options=options: run(RAR, 'a', '-idq', '-r', *options, p, name, cwd=parent),
+                  lambda p, f: run(RAR, 'x', '-idq', '-o+', p, f, out + os.sep)) for title, options in (('RAR', []), ('RAR solid', ['-s']))]
+    if TAR:
+        # The archive is given without a full path, because some versions take "C:" for the name of another computer.
+        ways.append(('tar (not compressed)', pack_tar, lambda p, f: run(TAR, '-x', *once, '-f', '../' + os.path.basename(p), f.replace(os.sep, '/'), cwd=out)))
+    if ZSTD and TAR:
+        ways += [('tar + zstd -9', pack_zstd('-9'), from_zstd), ('tar + zstd -22', pack_zstd('--ultra', '-22', '--long=27'), from_zstd)]
+
+    for title, pack, unpack in ways:
+        print(f'{name}, one file: {title}', end='', flush=True)
+        packed = os.path.join(WORK, 'one-packed.rar')
+        remove(packed)
+        try:
+            pack(packed)
+            times = []
+            for file in files:
+                best = 1e9
+                for _ in range(3):
+                    remove(out)
+                    os.makedirs(out)
+                    start = time.perf_counter()
+                    unpack(packed, file)
+                    best = min(best, time.perf_counter() - start)
+                if not filecmp.cmp(os.path.join(parent, file), os.path.join(out, file), shallow=False):
+                    raise RuntimeError('the file came back changed: ' + file)
+                times.append(1000 * best)
+            times.sort()
+            cells = f'{100 * size_of(packed) / size_of(source):.1f}% | {times[len(times) // 2]:.0f} ms | {times[-1]:.0f} ms'
+        except Exception as error:  # one failure must not waste the rest
+            cells = 'failed | | '
+            print(f'  {error} {(getattr(error, "stderr", None) or b"").decode("utf-8", "replace").strip()}', end='')
+        print('  ' + cells)
+        yield f'| {name} | {title} | {cells} |'
+
+
 def processor():
     try:
         if os.name == 'nt':
@@ -139,7 +211,12 @@ def main():
             sys.exit(f'missing {program}\nBuild first: cmake --preset release && cmake --build --preset release')
     remove(WORK)
     os.makedirs(WORK)
-    data = os.path.abspath(sys.argv[1])
+    arguments = [a for a in sys.argv[1:] if a != '--one-file']
+    only_one_file = len(arguments) < len(sys.argv) - 1
+    if not arguments:
+        sys.exit(__doc__)
+    results = 'bench-one-file.md' if only_one_file else 'bench-results.md'
+    data = os.path.abspath(arguments[0])
     if data.endswith('.qoc'):
         folder = os.path.join(os.path.dirname(data), 'testdata')
         if not os.path.isdir(folder):
@@ -147,7 +224,7 @@ def main():
             run(QOC, 'd', data, os.path.dirname(data))
         data = folder
     names = sorted(os.listdir(data), key=lambda n: (ORDER.index(n) if n in ORDER else len(ORDER), n))
-    compared = sys.argv[2:] or names
+    compared = arguments[1:] or names
     for name in compared:
         if name not in names:
             sys.exit(f'there is no {name} in {data}')
@@ -157,35 +234,46 @@ def main():
     print('\n'.join(lines))
 
     def save():  # after every step, so that nothing is lost if something goes wrong later
-        with open('bench-results.md', 'w', encoding='utf-8') as file:
+        with open(results, 'w', encoding='utf-8') as file:
             file.write('\n'.join(lines) + '\n')
 
-    print('in memory, with 1, 2, 4... threads:', flush=True)
-    lines += ['In memory, without the disk. Speeds in MB/s for a growing number of threads:', '']
-    with subprocess.Popen([BENCH, *(os.path.join(data, n) for n in names)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as bench:
-        for line in bench.stdout:
-            lines.append(line.decode('utf-8', 'replace').rstrip())
-            print(lines[-1], flush=True)
+    if not only_one_file:
+        print('in memory, with 1, 2, 4... threads:', flush=True)
+        lines += ['In memory, without the disk. Speeds in MB/s for a growing number of threads:', '']
+        with subprocess.Popen([BENCH, *(os.path.join(data, n) for n in names)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as bench:
+            for line in bench.stdout:
+                lines.append(line.decode('utf-8', 'replace').rstrip())
+                print(lines[-1], flush=True)
+                save()
+
+        lines += ['', 'Every cell: size after packing, speed of packing / unpacking in MB/s (whole program, with the disk).', '']
+        for number, name in enumerate(compared):
+            source, row = os.path.join(data, name), {}
+            for title, cell in columns(source):
+                print(f'{name}: {title}', end='', flush=True)
+                try:
+                    row[title] = cell()
+                except Exception as error:  # one failure must not waste the rest
+                    row[title] = 'failed'
+                    print(f'  {error} {(getattr(error, "stderr", None) or b"").decode("utf-8", "replace").strip()}')
+                else:
+                    print('  ' + row[title])
+            if number == 0:
+                lines += ['| data | ' + ' | '.join(row) + ' |', '|---' * (len(row) + 1) + '|']
+            lines.append(f'| {name} ({size_of(source) / 1e6:.1f} MB) | ' + ' | '.join(row.values()) + ' |')
             save()
 
-    lines += ['', 'Every cell: size after packing, speed of packing / unpacking in MB/s (whole program, with the disk).', '']
-    for number, name in enumerate(compared):
-        source, row = os.path.join(data, name), {}
-        for title, cell in columns(source):
-            print(f'{name}: {title}', end='', flush=True)
-            try:
-                row[title] = cell()
-            except Exception as error:  # one failure must not waste the rest
-                row[title] = 'failed'
-                print(f'  {error} {(getattr(error, "stderr", None) or b"").decode("utf-8", "replace").strip()}')
-            else:
-                print('  ' + row[title])
-        if number == 0:
-            lines += ['| data | ' + ' | '.join(row) + ' |', '|---' * (len(row) + 1) + '|']
-        lines.append(f'| {name} ({size_of(source) / 1e6:.1f} MB) | ' + ' | '.join(row.values()) + ' |')
-        save()
+    folders = [name for name in compared if os.path.isdir(os.path.join(data, name))]
+    if folders:
+        start = 1000 * min(run(QOC, '--help') for _ in range(10))
+        lines += ['', f'One file from a packed folder, 20 files chosen at random. Whole programs, with the disk. Just starting qoc takes {start:.0f} ms of it.', '',
+                  '| data | packed with | size | typical file | slowest file |', '|---|---|---|---|---|']
+        for name in folders:
+            for line in one_file(os.path.join(data, name)):
+                lines.append(line)
+                save()
     remove(WORK)
-    print('Done. The tables are in ' + os.path.abspath('bench-results.md'))
+    print('Done. The tables are in ' + os.path.abspath(results))
 
 
 if __name__ == '__main__':
