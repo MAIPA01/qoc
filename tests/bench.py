@@ -9,7 +9,7 @@ Build first: cmake --preset release && cmake --build --preset release
 zstd and RAR are optional: install zstd, tar and WinRAR/rar to have their columns too.
 Only the standard library of Python 3.8 or newer is needed. It takes about 5 to 15 minutes.
 """
-import filecmp, os, platform, shutil, subprocess, sys, tarfile, time
+import filecmp, glob, os, platform, shutil, subprocess, sys, tarfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = '.exe' if os.name == 'nt' else ''
@@ -20,14 +20,18 @@ ORDER = ['kod.py', 'program.bin', 'rekordy.bin', 'wykres.rgba', 'zdjecia.rgb', '
 
 
 def find(name, *places):
-    return shutil.which(name) or next((p for p in places if os.path.exists(p)), None)
+    """Looks for a program in PATH and then in `places`, which may contain * and **."""
+    found = [os.path.join(folder.strip('"'), name + EXE) for folder in os.environ.get('PATH', '').split(os.pathsep) if folder]
+    for place in places:
+        found += sorted(glob.glob(place, recursive=True), reverse=True)  # the newest version first
+    found = [path for path in found if os.path.isfile(path)]
+    # Programs from usr\bin of MSYS2 and Git pretend to be on Linux, which makes files slow. Only as a last resort.
+    slow = [path for path in found if os.name == 'nt' and '/usr/bin/' in path.replace('\\', '/').lower()]
+    return next((path for path in found if path not in slow), slow[0] if slow else None)
 
 
-ZSTD = find('zstd')
-# On Windows we take the tar that comes with the system. The one from MSYS2 is slower.
-TAR = os.path.join(os.environ.get('SystemRoot', ''), 'System32', 'tar.exe')
-if not os.path.exists(TAR):
-    TAR = find('tar')
+ZSTD = find('zstd', r'C:\Program Files\zstd\**\zstd.exe', r'C:\Program Files (x86)\zstd\**\zstd.exe')
+TAR = find('tar', r'C:\Windows\System32\tar.exe')
 RAR = find('rar', r'C:\Program Files\WinRAR\Rar.exe', r'C:\Program Files (x86)\WinRAR\Rar.exe')
 
 
@@ -148,7 +152,9 @@ def main():
         if name not in names:
             sys.exit(f'there is no {name} in {data}')
 
-    lines = [f'Processor: {processor()}, {os.cpu_count()} threads', f'System: {platform.system()} {platform.release()} {platform.machine()}', '']
+    lines = [f'Processor: {processor()}, {os.cpu_count()} threads', f'System: {platform.system()} {platform.release()} {platform.machine()}']
+    lines += [f'{title}: {path or "not found"}' for title, path in (('zstd', ZSTD), ('tar', TAR), ('RAR', RAR))] + ['']
+    print('\n'.join(lines))
 
     def save():  # after every step, so that nothing is lost if something goes wrong later
         with open('bench-results.md', 'w', encoding='utf-8') as file:
