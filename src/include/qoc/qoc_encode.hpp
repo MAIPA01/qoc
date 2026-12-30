@@ -37,6 +37,7 @@ constexpr size_t defaultChunk(Level level) { return level == Level::Ultra ? 8u <
 
 // This much data is packed together, as a chain of chunks that may copy from earlier chunks.
 constexpr size_t chainSize = 256u << 20;
+constexpr size_t border = 48;  // chunks start only every this many bytes, so as not to cut a unit or a block of a texture
 
 struct Settings {
     size_t unit = 1;               // default unit: a chunk uses another one only if it clearly helps
@@ -864,6 +865,7 @@ inline View filterChunk(View in, const ChunkSettings& c, Bytes& room) {
         if (c.filter == Filter::UnitByte || c.filter == Filter::UnitByteStep) unitByteFilter(room, c.unit, c.phase, true);
         if (c.filter == Filter::UnitByteStep) stepFilter(room, c.step * c.unit, true);
         if (c.filter == Filter::Predict16) predict16Filter(room, c.step, c.phase, true);
+        if (c.filter == Filter::Parts) partsFilter(room, c, true);
     }
     return room;
 }
@@ -872,7 +874,7 @@ inline View filterChunk(View in, const ChunkSettings& c, Bytes& room) {
 template <size_t Fixed>
 void packSegment(const Segment& segment, const Settings& s, const ChunkSettings& c, auto&& use) {
     const View in = segment.data;
-    const bool usedStep = c.filter == Filter::Delta || c.filter == Filter::UnitByteStep || c.filter == Filter::Predict16;
+    const bool usedStep = c.filter == Filter::Delta || c.filter == Filter::UnitByteStep || c.filter == Filter::Predict16 || c.filter == Filter::Parts;
     const size_t diffStep = usedStep ? 1 : c.step;  // these filters have already used the step
 
     const bool route = s.level >= Level::Max;  // look for the cheapest route?
@@ -925,7 +927,7 @@ inline size_t findStride(View sample) {
 
 // A sample of a piece of data: a few slices spread evenly from start to end.
 inline Bytes takeSample(View in, size_t unit, size_t pieces, size_t piece) {
-    const size_t align = std::lcm(size_t{24}, unit);  // a slice starts at the beginning of a unit, for every unit we try
+    const size_t align = std::lcm(border, unit);  // a slice starts at the beginning of a unit, for every unit we try
     Bytes sample;
     if (in.size() <= pieces * piece) {
         append(sample, in);
@@ -939,6 +941,53 @@ inline Bytes takeSample(View in, size_t unit, size_t pieces, size_t piece) {
 }
 inline Bytes smallSample(View in, size_t unit) { return takeSample(in, unit, 4, 8 << 10); }
 inline Bytes largeSample(View in, size_t unit, Level level) { return takeSample(in, unit, 8, level == Level::Fast ? 16 << 10 : 32 << 10); }
+
+// Which ways of dividing into parts may suit the data? We count how short the bytes of each part would be on their own,
+// and return only the ways clearly better than leaving the data as it is, usually none.
+inline std::vector<ChunkSettings> findParts(View sample) {
+    constexpr size_t most = 16;
+    using Counts = std::array<std::uint32_t, 256>;
+    std::array<Counts, most> byPlace{};
+    for (size_t i = 0; i < sample.size(); ++i) ++byPlace[i % most][sample[i]];
+
+    // The size in bits of bytes with these counts, together with a table of codes.
+    auto bitsOf = [](const Counts& counts) {
+        const auto all = static_cast<float>(std::accumulate(counts.begin(), counts.end(), 0u));
+        float bits = 0;
+        for (const std::uint32_t n : counts) if (n > 0) bits += static_cast<float>(n) * std::log2(all / static_cast<float>(n)) + 4;
+        return bits;
+    };
+    auto add = [](Counts& to, const Counts& from) { for (size_t i = 0; i < 256; ++i) to[i] += from[i]; };
+    Counts whole{};
+    for (const Counts& counts : byPlace) add(whole, counts);
+
+    struct Way {
+        size_t block, starts;
+    };
+    constexpr Way ways[] = {{2, 0b11}, {4, 0b1111}, {8, 0b11111111},                    // numbers: every byte on its own
+                            {8, 0b10001}, {8, 0b101}, {16, 0b1000100000101}, {16, 0b10100000101}};  // textures: BC1, BC4, BC3, BC5
+    const float enough = bitsOf(whole) * 0.96f;
+    std::vector<ChunkSettings> good;
+    for (const auto [block, starts] : ways) {
+        float smallest = enough;
+        ChunkSettings best{1, Filter::Parts, starts};
+        for (size_t first = 0; first < block; first += block > 4 ? 4 : block) {
+            float bits = 0;
+            for (size_t start = 0, end; start < block; start = end) {
+                Counts part{};
+                for (end = start; end == start || (end < block && !(starts >> end & 1)); ++end)
+                    for (size_t place = first + end; place < first + most; place += block) add(part, byPlace[place % most]);
+                bits += bitsOf(part);
+            }
+            if (bits < smallest) {
+                smallest = bits;
+                best.phase = first + 16 * (block - 1);
+            }
+        }
+        if (smallest < enough) good.push_back(best);
+    }
+    return good;
+}
 
 // The chosen settings and the size of the large sample packed with them (0: not checked).
 struct Choice {
@@ -1006,6 +1055,9 @@ inline Choice chooseSettings(View in, Settings s) {
                 for (const size_t numbers : {2, 4}) attempt({numbers, Filter::Predict16, stride % 2 ? 2 : stride, phase}, forced);
     }
 
+    if (allowed(Filter::Parts))
+        for (const ChunkSettings& parts : findParts(sample)) attempt(parts, forced);
+
     std::ranges::stable_sort(candidates, {}, &Candidate::size);
     const size_t close = candidates[0].size + candidates[0].size / 8 + 100;
     size_t finalists = 1;
@@ -1026,7 +1078,7 @@ struct Piece {
 };
 
 // A sample does not show distant repeats, and a filter breaks them: it changes bytes, so they no longer match earlier ones.
-// So a piece of which more than half repeats from far away goes back to the default unit without a filter.
+// So a piece of which more than half repeats from far away takes the settings of the place it repeats.
 inline void keepRepeats(View in, std::span<Piece> pieces, const Settings& s) {
     const ChunkSettings plain{s.unit};
     auto changesBytes = [&](const Piece& piece) { return piece.settings.filter != Filter::None || piece.settings.unit != plain.unit; };
@@ -1034,8 +1086,7 @@ inline void keepRepeats(View in, std::span<Piece> pieces, const Settings& s) {
     inParallel((pieces.size() + together - 1) / together, s.threads, [&](size_t job) {
         auto group = pieces.subspan(job * together);
         group = group.first(std::min(together, group.size()));
-        while (!group.empty() && !changesBytes(group.back())) group = group.first(group.size() - 1);
-        if (group.empty()) return;  // usually we stop here
+        if (std::ranges::none_of(group, changesBytes)) return;  // usually we stop here
 
         const size_t begin = group.front().start;
         std::vector<size_t> ends;
@@ -1043,9 +1094,16 @@ inline void keepRepeats(View in, std::span<Piece> pieces, const Settings& s) {
         std::vector<std::vector<FarCopy>> found(group.size());
         findFar(in.subspan(begin, ends.back()), ends, found, [](size_t) {});
         for (size_t i = 0; i < group.size(); ++i) {
-            size_t repeated = 0;
-            for (const FarCopy& copy : found[i]) repeated += std::min(copy.end, ends[i]) - std::max(copy.start, ends[i] - group[i].size);
-            if (changesBytes(group[i]) && repeated > group[i].size / 2) group[i].settings = plain, group[i].sampleSize = 0;
+            std::vector<size_t> repeated(i + 1);  // how much comes from each earlier piece
+            for (const FarCopy& copy : found[i]) {
+                const size_t start = std::max(copy.start, ends[i] - group[i].size);
+                repeated[static_cast<size_t>(std::ranges::upper_bound(ends, start - copy.distance) - ends.begin())] += std::min(copy.end, ends[i]) - start;
+            }
+            if (std::accumulate(repeated.begin(), repeated.end(), size_t{0}) <= group[i].size / 2) continue;
+            const Piece& source = group[static_cast<size_t>(std::ranges::max_element(repeated) - repeated.begin())];
+            if (source.settings == group[i].settings) continue;
+            group[i].settings = source.settings;
+            group[i].sampleSize = 0;
         }
     });
 }
@@ -1055,8 +1113,7 @@ inline void keepRepeats(View in, std::span<Piece> pieces, const Settings& s) {
 // almost as good for it. A new chunk does not see short repeats from before it, so it only
 // pays with a clear gain.
 inline std::vector<Piece> splitIntoChunks(View in, const Settings& s) {
-    constexpr size_t together = 24;  // borders fall every 24 bytes, so as not to cut a unit
-    const size_t pieceSize = std::min<size_t>(s.chunk, s.level <= Level::High ? 2u << 20 : 1u << 20) / together * together;
+    const size_t pieceSize = std::min<size_t>(s.chunk, s.level <= Level::High ? 2u << 20 : 1u << 20) / border * border;
     std::vector<Piece> pieces((in.size() + pieceSize - 1) / pieceSize);
     auto dataOf = [&](const Piece& piece) { return in.subspan(piece.start, piece.size); };
 
@@ -1091,10 +1148,10 @@ inline std::vector<Piece> splitIntoChunks(View in, const Settings& s) {
     // We divide an area that is too large into equal parts, so that the threads get the same amount of work.
     std::vector<Piece> chunks;
     for (const Piece& area : areas) {
-        const size_t parts = area.size <= s.chunk ? 1 : (area.size - 1) / (s.chunk - together) + 1;
+        const size_t parts = area.size <= s.chunk ? 1 : (area.size - 1) / (s.chunk - border) + 1;
         for (size_t i = 0; i < parts; ++i) {
-            const size_t from = area.size * i / parts / together * together;
-            const size_t to = i + 1 == parts ? area.size : area.size * (i + 1) / parts / together * together;
+            const size_t from = area.size * i / parts / border * border;
+            const size_t to = i + 1 == parts ? area.size : area.size * (i + 1) / parts / border * border;
             chunks.push_back({area.start + from, to - from, area.settings});
         }
     }
@@ -1173,14 +1230,13 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
 // Every file of a folder in chunks of its own (a chain). No chunk needs data from another file, so to get one
 // file it is enough to unpack only its chunks.
 inline std::vector<std::vector<Piece>> splitIntoFiles(View in, const Settings& s) {
-    constexpr size_t together = 24;
     std::vector<std::vector<Piece>> chains(s.files.size());
     inParallel(chains.size(), s.threads, [&](size_t i) {
         const size_t start = s.files[i], size = (i + 1 < s.files.size() ? s.files[i + 1] : in.size()) - start;
-        const size_t parts = size == 0 ? 0 : (size - 1) / (s.chunk - together) + 1;
+        const size_t parts = size == 0 ? 0 : (size - 1) / (s.chunk - border) + 1;
         for (size_t k = 0; k < parts; ++k) {
-            const size_t from = start + size * k / parts / together * together;
-            const size_t to = k + 1 == parts ? start + size : start + size * (k + 1) / parts / together * together;
+            const size_t from = start + size * k / parts / border * border;
+            const size_t to = k + 1 == parts ? start + size : start + size * (k + 1) / parts / border * border;
             chains[i].push_back({from, to - from, chooseSettings(in.subspan(from, to - from), s).settings});
         }
     });

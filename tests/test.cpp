@@ -179,7 +179,8 @@ void testFilters() {
         for (auto& b : data) b = codes[rng() % std::size(codes)];
         const size_t unit = 3 + rng() % 2;
         const qoc::ChunkSettings all[] = {{1, qoc::Filter::X86}, {1, qoc::Filter::Arm64}, {1, qoc::Filter::Delta, 1 + rng() % 9}, {unit, qoc::Filter::UnitByte, 1, rng() % unit},
-                                          {unit, qoc::Filter::UnitByteStep, 1 + rng() % 9, rng() % unit}, {2, qoc::Filter::Predict16, 2 + 2 * (rng() % 3), rng() % 2}};
+                                          {unit, qoc::Filter::UnitByteStep, 1 + rng() % 9, rng() % unit}, {2, qoc::Filter::Predict16, 2 + 2 * (rng() % 3), rng() % 2},
+                                          {1, qoc::Filter::Parts, 1 + rng() % 65535, rng() % 256}};
         for (const auto& c : all) {
             qoc::Bytes room;
             const qoc::View changed = qoc::filterChunk(data, c, room);
@@ -258,7 +259,7 @@ int main(int argc, char** argv) {
         s.threads = static_cast<unsigned>(1 + r(3));
         auto packed = qoc::encode(b, s);
         const auto back = qoc::decode(packed, 1 + rng() % 3);
-        const size_t limit = qoc::headerSize + b.size() + qoc::chunkHeaderSize * (b.size() / (s.chunk - 24) + 1);
+        const size_t limit = qoc::headerSize + b.size() + qoc::chunkHeaderSize * (b.size() / (s.chunk - qoc::border) + 1);
         if (!back || *back != b || packed.size() > limit) { std::println("ERROR: size {}, unit {}", b.size(), unit); std::exit(1); }
         return packed;
     };

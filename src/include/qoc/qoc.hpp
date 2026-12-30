@@ -76,14 +76,14 @@ constexpr size_t maxCount = 287;      // COPY, COPY2: 32 + extra
 constexpr size_t maxDiffCount = 271;  // DIFF: 16 + extra
 constexpr size_t maxDistance = ~std::uint32_t{0};
 
-enum class Filter : Byte { None, X86, Delta, UnitByte, UnitByteStep, Predict16, Arm64 };
+enum class Filter : Byte { None, X86, Delta, UnitByte, UnitByteStep, Predict16, Arm64, Parts };
 
 // The settings of one chunk, stored in its header.
 struct ChunkSettings {
     size_t unit = 1;
     Filter filter = Filter::None;
-    size_t step = 1;  // in units; with the delta filter a unit is always 1 byte
-    size_t phase = 0;  // UnitByte: which byte of a unit we subtract; Predict16: the byte at which the numbers start
+    size_t step = 1;  // in units; with the delta filter a unit is always 1 byte; Parts: which bytes of a block start a part
+    size_t phase = 0;  // UnitByte: which byte of a unit we subtract; Predict16: the byte at which the numbers start; Parts: see partsBlock
     bool splitFresh = false;  // new units in 16 streams, see kindOf
     bool linked = false;      // may copy from earlier chunks
     bool operator==(const ChunkSettings&) const = default;
@@ -443,6 +443,41 @@ inline bool decodeChunk(View in, std::span<Byte> out, const ChunkSettings& c, si
     return withUnit(c.unit, [&]<size_t Fixed>() { return decodeBlocks<Fixed>(streams, out, c, before, needEarlier, ready); });
 }
 
+// Parts: data made of blocks of the same kind, for example a texture (colors and pattern) or an array of numbers
+// (high and low bytes). First come the first parts of all blocks, then all second parts, and so on.
+//   phase = first + 16 * (size of a block - 1), blocks start at the byte `first`
+//   step  = a bit for every byte of a block, lowest first: does a new part start here?
+constexpr size_t partsBlock(const ChunkSettings& c) { return c.phase / 16 + 1; }
+constexpr size_t partsFirst(const ChunkSettings& c) { return c.phase % 16; }
+
+inline void partsFilter(std::span<Byte> data, const ChunkSettings& c, bool forward) {
+    const size_t block = partsBlock(c), blocks = (data.size() - std::min(data.size(), partsFirst(c))) / block;
+    const std::span<Byte> body = data.subspan(std::min(data.size(), partsFirst(c)), blocks * block);
+    const Bytes from(body.begin(), body.end());
+    size_t place = 0;  // where the current part lies when all of them are together
+    for (size_t start = 0, end; start < block; start = end) {
+        for (end = start + 1; end < block && !(c.step >> end & 1);) ++end;
+        const size_t length = end - start;
+        // A length known to the compiler makes the loop many times faster.
+        auto move = [&]<size_t Fixed>() {
+            const size_t n = Fixed ? Fixed : length;
+            for (size_t i = 0; i < blocks; ++i) {
+                const size_t apart = i * block + start, together = place + i * n;
+                if (forward) std::memcpy(body.data() + together, from.data() + apart, n);
+                else std::memcpy(body.data() + apart, from.data() + together, n);
+            }
+        };
+        switch (length) {
+        case 1: move.template operator()<1>(); break;
+        case 2: move.template operator()<2>(); break;
+        case 4: move.template operator()<4>(); break;
+        case 8: move.template operator()<8>(); break;
+        default: move.template operator()<0>();
+        }
+        place += blocks * length;
+    }
+}
+
 inline void undoFilter(std::span<Byte> data, const ChunkSettings& c) {
     if (c.filter == Filter::X86) x86Filter(data, false);
     if (c.filter == Filter::Arm64) arm64Filter(data, false);
@@ -450,6 +485,7 @@ inline void undoFilter(std::span<Byte> data, const ChunkSettings& c) {
     if (c.filter == Filter::UnitByteStep) stepFilter(data, c.step * c.unit, false);
     if (c.filter == Filter::UnitByte || c.filter == Filter::UnitByteStep) unitByteFilter(data, c.unit, c.phase, false);
     if (c.filter == Filter::Predict16) predict16Filter(data, c.step, c.phase, false);
+    if (c.filter == Filter::Parts) partsFilter(data, c, false);
 }
 
 // What does the file hold? Stored in the header right after "qoc".
@@ -528,8 +564,8 @@ inline std::expected<File, std::string_view> open(View in) {
         c.splitFresh = flags & 2;
         c.step = reader.number(2);
         const bool unitByte = c.filter == Filter::UnitByte || c.filter == Filter::UnitByteStep;
-        const bool phaseOk = unitByte ? (c.unit == 3 || c.unit == 4) && c.phase < c.unit : c.filter == Filter::Predict16 ? c.phase < 2 && c.step % 2 == 0 : c.phase == 0;
-        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 6 || flags > 3 || !phaseOk || (c.linked && file.chunks.empty()) || c.step == 0) return std::unexpected("the file is damaged (chunk header)");
+        const bool phaseOk = unitByte ? (c.unit == 3 || c.unit == 4) && c.phase < c.unit : c.filter == Filter::Predict16 ? c.phase < 2 && c.step % 2 == 0 : c.filter == Filter::Parts || c.phase == 0;
+        if (chunkSize == 0 || chunkSize > maxChunk || c.unit == 0 || filter > 7 || flags > 3 || !phaseOk || (c.linked && file.chunks.empty()) || c.step == 0) return std::unexpected("the file is damaged (chunk header)");
         file.chunks.push_back({start, chunkSize, sum, c, reader.take(bytes)});
         start += chunkSize;
     }

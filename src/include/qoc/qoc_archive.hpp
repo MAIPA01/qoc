@@ -109,9 +109,9 @@ inline void makeProgram([[maybe_unused]] const fs::path& name) {
 #endif
 }
 
-// The content of each file starts at an offset divisible by 24; gaps are filled with zeros. This way units
+// The content of each file starts at an offset divisible by 48; gaps are filled with zeros. This way units
 // of 2, 3, 4 or 8 bytes lie the same way in every file and pack better.
-constexpr std::uint64_t fileAlign = 24;
+constexpr std::uint64_t fileAlign = 48;
 constexpr std::uint64_t entrySize = 19;  // bytes of an entry in the list, without its path
 constexpr std::uint64_t aligned(std::uint64_t position) { return (position + fileAlign - 1) / fileAlign * fileAlign; }
 
