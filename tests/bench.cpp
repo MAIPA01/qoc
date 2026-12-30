@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <expected>
 #include <print>
+#include <random>
 
 // The shortest of several runs, in seconds. The others were disturbed by something.
 double measure(int runs, auto&& work) {
@@ -15,6 +16,28 @@ double measure(int runs, auto&& work) {
         best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     }
     return best;
+}
+
+// How long it takes to get one file out of a folder packed in memory, on one thread: 100 files chosen at random.
+// Returns a row of the table.
+std::string oneFile(const std::string& name, const qoc::Bytes& data, const qoc::Bytes& packed) {
+    std::vector<qoc::Entry> entries;
+    const double opening = measure(5, [&] { entries = qoc::readList(qoc::orFail(qoc::open(packed)), 1); });
+    std::erase_if(entries, [](const qoc::Entry& entry) { return entry.size == 0; });
+    std::ranges::shuffle(entries, std::mt19937(1));
+    entries.resize(std::min<size_t>(entries.size(), 100));
+    if (entries.empty()) return "";
+
+    const qoc::File file = qoc::orFail(qoc::open(packed));
+    std::vector<double> times;
+    for (const qoc::Entry& entry : entries) {
+        std::expected<qoc::Bytes, std::string_view> back;
+        times.push_back(measure(2, [&] { back = qoc::decodeRange(file, entry.start, entry.size, 1); }));
+        if (!back || !std::ranges::equal(*back, qoc::View(data).subspan(entry.start, entry.size))) throw std::runtime_error("the file came back changed");
+    }
+    std::ranges::sort(times);
+    return std::format("| {} | {:.2f}% | {:.2f} ms | {:.3f} ms | {:.2f} ms |\n", name, 100.0 * static_cast<double>(packed.size()) / static_cast<double>(data.size()),
+                       opening * 1e3, times[times.size() / 2] * 1e3, times.back() * 1e3);
 }
 
 int main(int argc, char** argv) try {
@@ -29,6 +52,7 @@ int main(int argc, char** argv) try {
     for (size_t i = 0; i < threads.size(); ++i) std::print("---|");
     std::println("");
 
+    std::string single;  // the second table, only for folders
     for (int i = 1; i < argc; ++i) {
         const std::filesystem::path path = argv[i];
         qoc::Settings s;
@@ -49,7 +73,19 @@ int main(int argc, char** argv) try {
             }
             std::println("");
             std::fflush(stdout);
+            if (s.archive) {
+                const std::string row = qoc::toText(path.filename()) + " | " + name;
+                single += oneFile(row, data, packed);
+                qoc::Settings one = s;
+                one.chunk = 0;
+                one.files = qoc::fileStarts(data);
+                single += oneFile(row + " --single", data, qoc::encode(data, one));
+            }
         }
+    }
+    if (!single.empty()) {
+        std::println("\nOne file from a packed folder, in memory, on one thread. Time to read the list of files, then to unpack a typical file and the slowest one of 100:\n");
+        std::println("| data | mode | size | open | typical file | slowest file |\n|---|---|---|---|---|---|\n{}", single);
     }
 } catch (const std::exception& e) {
     std::println(stderr, "Error: {}", e.what());

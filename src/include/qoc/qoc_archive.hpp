@@ -160,16 +160,10 @@ Bytes packFolder(const fs::path& folder, auto&& leaveOut, size_t& skipped) {
     return data;
 }
 
-// Reads only the list of files, that is unpacks just the beginning of the archive.
-inline std::vector<Entry> readList(const File& file, unsigned threads = 0) {
-    Bytes data = orFail(decodeRange(file, 0, file.chunks.empty() ? 0 : file.chunks[0].size, threads));
-    Reader reader(data);
+// Understands the list of files. `size` is the size of the whole data, of which `list` is the beginning.
+inline std::vector<Entry> parseList(View list, std::uint64_t size) {
+    Reader reader(list);
     const std::uint64_t listSize = reader.number(8);
-    if (reader.failed || listSize < 12 || listSize > file.size) fail("the archive is damaged (list of files)");
-    if (listSize > data.size()) data = orFail(decodeRange(file, 0, listSize, threads));
-
-    reader = Reader(View(data).first(listSize));
-    reader.take(8);
     const size_t count = reader.number(4);
     std::vector<Entry> entries;
     std::uint64_t start = listSize;
@@ -183,13 +177,30 @@ inline std::vector<Entry> readList(const File& file, unsigned threads = 0) {
         entry.path.assign(path.begin(), path.end());
         if (!entry.isFolder()) start = aligned(start);
         entry.start = start;
-        if (reader.failed || program > 1 || entry.path.empty() || start > file.size || entry.size > file.size - start || (entry.isFolder() && entry.size > 0))
+        if (reader.failed || program > 1 || entry.path.empty() || start > size || entry.size > size - start || (entry.isFolder() && entry.size > 0))
             fail("the archive is damaged (list of files)");
         start += entry.size;
         entries.push_back(std::move(entry));
     }
-    if (!reader.finished() || start != file.size) fail("the archive is damaged (list of files)");
+    if (!reader.finished() || start != size) fail("the archive is damaged (list of files)");
     return entries;
+}
+
+// Reads only the list of files, that is unpacks just the beginning of the archive.
+inline std::vector<Entry> readList(const File& file, unsigned threads = 0) {
+    Bytes data = orFail(decodeRange(file, 0, file.chunks.empty() ? 0 : file.chunks[0].size, threads));
+    const std::uint64_t listSize = Reader(data).number(8);
+    if (data.size() < 8 || listSize < 12 || listSize > file.size) fail("the archive is damaged (list of files)");
+    if (listSize > data.size()) data = orFail(decodeRange(file, 0, listSize, threads));
+    return parseList(View(data).first(listSize), file.size);
+}
+
+// For Settings::files: where the list and each file start in the data made by packFolder.
+inline std::vector<size_t> fileStarts(View data) {
+    std::vector<size_t> starts{0};
+    for (const Entry& entry : parseList(data.first(Reader(data).number(8)), data.size()))
+        if (entry.size > 0) starts.push_back(static_cast<size_t>(entry.start));
+    return starts;
 }
 
 // An archive from a stranger must not write outside the chosen folder, for example to "../../password.txt".
@@ -227,8 +238,23 @@ inline size_t extract(const File& file, const fs::path& target, const std::vecto
         if (!entry.isFolder() && fs::exists(fs::symlink_status(target / toPath(entry.path)))) fail("the file already exists and will not be overwritten: " + toText(target / toPath(entry.path)));
     }
     if (entries.empty()) return 0;
-    const std::uint64_t begin = entries.front().start, end = entries.back().start + entries.back().size;
-    const Bytes data = orFail(decodeRange(file, begin, end - begin, threads));
+
+    // Files that lie side by side or in the same chain of chunks are unpacked together, and what is between
+    // distant ones is skipped.
+    struct Part {
+        std::uint64_t begin, end;
+        Bytes data;
+    };
+    std::vector<Part> parts;
+    std::vector<size_t> partOf(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const Entry& entry = entries[i];
+        if (entry.isFolder()) continue;
+        if (parts.empty() || file.chunks[chainStart(file, chunkAt(file, entry.start))].start > aligned(parts.back().end)) parts.push_back({entry.start, entry.start, {}});
+        parts.back().end = entry.start + entry.size;
+        partOf[i] = parts.size() - 1;
+    }
+    for (Part& part : parts) part.data = orFail(decodeRange(file, part.begin, part.end - part.begin, threads));
 
     // First all folders, then files on many threads, because creating each new file takes the system a while.
     std::set<fs::path> folders;
@@ -246,7 +272,8 @@ inline size_t extract(const File& file, const fs::path& target, const std::vecto
         if (entry.isFolder()) return;
         try {
             const fs::path path = target / toPath(entry.path);
-            writeFile(path, View(data).subspan(entry.start - begin, entry.size));
+            const Part& part = parts[partOf[i]];
+            writeFile(path, View(part.data).subspan(entry.start - part.begin, entry.size));
             if (entry.program) makeProgram(path);
             writeTime(path, entry.time);
             ++files;

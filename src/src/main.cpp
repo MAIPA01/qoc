@@ -28,6 +28,8 @@ constexpr const char* help =
     "                         2 or max     even smaller, even slower\n"
     "                         3 or ultra   smallest file, slowest\n"
     "  -c, --chunk 4M         largest chunk, 1K-64M (default 4M, for ultra 8M)\n"
+    "  -s, --single           pack every file of a folder on its own: the result is larger,\n"
+    "                         but one file can be extracted in a moment\n"
     "  -p, --package 100M     split into packages of at most this size: result.qoc, result.001.qoc, ...\n"
     "  -P, --password         encrypt with a password, the program asks for it; a forgotten one cannot be recovered\n"
     "\n"
@@ -102,6 +104,7 @@ struct Options {
     std::string input, output;
     qoc::Settings settings;
     bool chunkGiven = false;
+    bool single = false;              // every file of a folder on its own
     std::size_t partSize = 0;         // 0 = no packages
     bool encrypt = false;
     std::vector<std::string> wanted;  // files given with -f, empty = all
@@ -154,6 +157,7 @@ Options parseOptions(const std::vector<std::string>& args) {
         packing = packing || !general;
         if (general) {}
         else if (is("-m", "--mode")) s.level = parseLevel(value());
+        else if (is("-s", "--single")) o.single = true;
         else if (is("-c", "--chunk")) s.chunk = parseNumber(value(), qoc::minChunk, qoc::maxChunk), o.chunkGiven = true;
         else if (is("-p", "--package")) o.partSize = parseNumber(value(), 1024, std::size_t{1} << 50);
         else if (is("-P", "--password")) o.encrypt = true;
@@ -176,7 +180,7 @@ Options parseOptions(const std::vector<std::string>& args) {
 
     const bool list = o.command == Options::Command::List, compress = o.command == Options::Command::Compress;
     if (names.size() != (list ? 2 : 3)) fail(list ? "give one archive: qoc list ARCHIVE.qoc" : "give two names: what and where to (help: qoc --help)");
-    if (packing && !compress) fail("mode, chunk, unit, filter, packages and password can only be set when packing");
+    if (packing && !compress) fail("mode, chunk, unit, filter, --single, packages and password can only be set when packing");
     if (!o.wanted.empty() && o.command != Options::Command::Decompress) fail("--file only works when unpacking");
     o.input = names[1];
     if (!list) o.output = names[2];
@@ -271,8 +275,10 @@ void compress(Options o) {
         data = qoc::packFolder(input, [&](const fs::path& file) { return mainName(fs::weakly_canonical(file)) == self; }, skipped);
         if (skipped > 0) std::println("skipped links and special files: {}", skipped);
         o.settings.archive = true;
-        if (!o.chunkGiven && o.settings.level == qoc::Level::Fast) o.settings.chunk = 8u << 20;  // similar files in a folder lie far apart
+        if (o.single) o.settings.files = qoc::fileStarts(data);
+        if (!o.chunkGiven && !o.single && o.settings.level == qoc::Level::Fast) o.settings.chunk = 8u << 20;  // similar files in a folder lie far apart
     } else {
+        if (o.single) fail("--single only makes sense for a folder");
         data = readFile(input);
     }
     qoc::Bytes packed = qoc::encode(data, o.settings);

@@ -43,6 +43,7 @@ struct Settings {
     bool forceUnit = false;        // true: every chunk uses exactly `unit`
     std::optional<Filter> filter;  // empty: every chunk chooses its filter
     size_t chunk = 0;              // the largest size, 1 KB..64 MB, 0 = depends on the mode
+    std::vector<size_t> files;     // where the files of a folder start, see splitIntoFiles; empty = pack them together
     bool archive = false;          // the data is a folder, see qoc_archive.hpp
     Level level = Level::Fast;
     unsigned threads = 0;          // 0 = as many as the processor has
@@ -1169,18 +1170,43 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
     for (const Bytes& chunk : chunks) append(out, chunk);
 }
 
+// Every file of a folder in chunks of its own (a chain). No chunk needs data from another file, so to get one
+// file it is enough to unpack only its chunks.
+inline std::vector<std::vector<Piece>> splitIntoFiles(View in, const Settings& s) {
+    constexpr size_t together = 24;
+    std::vector<std::vector<Piece>> chains(s.files.size());
+    inParallel(chains.size(), s.threads, [&](size_t i) {
+        const size_t start = s.files[i], size = (i + 1 < s.files.size() ? s.files[i + 1] : in.size()) - start;
+        const size_t parts = size == 0 ? 0 : (size - 1) / (s.chunk - together) + 1;
+        for (size_t k = 0; k < parts; ++k) {
+            const size_t from = start + size * k / parts / together * together;
+            const size_t to = k + 1 == parts ? start + size : start + size * (k + 1) / parts / together * together;
+            chains[i].push_back({from, to - from, chooseSettings(in.subspan(from, to - from), s).settings});
+        }
+    });
+    return chains;
+}
+
 inline Bytes encode(View in, Settings s) {
     if (s.chunk == 0) s.chunk = defaultChunk(s.level);
-    const std::vector<Piece> pieces = splitIntoChunks(in, s);
-
     Bytes out(magic.begin(), magic.end());
     put(out, s.archive ? Folder : Plain, 1);
     put(out, in.size(), 8);
+    if (!s.files.empty()) {
+        const auto chains = splitIntoFiles(in, s);
+        std::vector<Bytes> packed(chains.size());
+        Settings one = s;
+        one.threads = 1;  // the threads already work on different files
+        inParallel(chains.size(), s.threads, [&](size_t i) { encodeChain(in, chains[i], one, packed[i]); });
+        for (const Bytes& chain : packed) append(out, chain);
+        return out;
+    }
+    const std::vector<Piece> pieces = splitIntoChunks(in, s);
     for (size_t i = 0; i < pieces.size();) {
         size_t n = 1, size = pieces[i].size;
         while (i + n < pieces.size() && size + pieces[i + n].size <= chainSize) size += pieces[i + n++].size;
         const auto chain = std::span(pieces).subspan(i, n);
-        if (s.level == Level::Fast) {  // fast mode does not look for distant repeats, so every chunk stands alone
+        if (s.level == Level::Fast) {  // fast mode does not look for distant repeats, so there every chunk stands alone
             std::vector<Bytes> chunks(n);
             inParallel(n, s.threads, [&](size_t k) { encodeChain(in, chain.subspan(k, 1), s, chunks[k]); });
             for (const Bytes& chunk : chunks) append(out, chunk);

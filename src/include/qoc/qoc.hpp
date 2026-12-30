@@ -538,18 +538,23 @@ inline std::expected<File, std::string_view> open(View in) {
     return file;
 }
 
+// The number of the chunk with this place, that is the last one that starts at or before it.
+inline size_t chunkAt(const File& file, std::uint64_t place) {
+    return static_cast<size_t>(std::ranges::upper_bound(file.chunks, place, {}, &File::Chunk::start) - file.chunks.begin()) - 1;
+}
+
+// The first chunk needed to unpack chunk number i: a linked chunk needs the earlier ones.
+inline size_t chainStart(const File& file, size_t i) {
+    while (file.chunks[i].settings.linked) --i;
+    return i;
+}
+
 // Unpacks `length` bytes of data starting at `begin`. Only touches the chunks that hold them
 // and earlier ones of the same chain.
 inline std::expected<Bytes, std::string_view> decodeRange(const File& file, std::uint64_t begin, std::uint64_t length, unsigned threads = 0) {
     if (begin > file.size || length > file.size - begin) return std::unexpected("the file is damaged (a place outside the data)");
     if (length == 0) return Bytes{};
-    // The last chunk that starts at or before `begin`, and the last one needed.
-    auto chunkAt = [&](std::uint64_t place) {
-        return static_cast<size_t>(std::ranges::upper_bound(file.chunks, place, {}, &File::Chunk::start) - file.chunks.begin()) - 1;
-    };
-    size_t first = chunkAt(begin);
-    const size_t last = chunkAt(begin + length - 1);
-    while (file.chunks[first].settings.linked) --first;
+    const size_t first = chainStart(file, chunkAt(file, begin)), last = chunkAt(file, begin + length - 1);
     const std::uint64_t start = file.chunks[first].start;
 
     Bytes out(file.chunks[last].start + file.chunks[last].size - start);
@@ -562,8 +567,7 @@ inline std::expected<Bytes, std::string_view> decodeRange(const File& file, std:
     Progress progress(count);
     inParallel(count, threads, [&](size_t i) {
         const File::Chunk& chunk = file.chunks[first + i];
-        size_t chain = i;  // the first chunk of the chain
-        while (file.chunks[first + chain].settings.linked) --chain;
+        const size_t chain = chainStart(file, first + i) - first;
         const auto needEarlier = [&](size_t farther, size_t nearer) {
             const std::uint64_t from = chunk.start - farther, to = chunk.start - nearer;
             for (size_t k = i; k-- > chain;) {

@@ -10,14 +10,15 @@ QOC is at its best with raw, uncompressed data full of numbers: pixels, sound, v
 
 It is a good choice for:
 
-- **Games and programs** that keep a mix of raw assets in one package. Use `high`, or `fast` if reading on many cores matters most.
+- **Games and programs** that keep a mix of raw assets in one package. If the game loads files one at a time, pack with `--single`: see [one file from a folder](#one-file-from-a-folder).
 - **Measurements and simulations**: records from sensors, scientific arrays, binary logs. Our test records shrink to 12%, while `zstd --ultra -22` stops at 31%.
 - **Learning.** The whole format fits on three pages, and the code is short and commented.
 - **Your own projects** in C++ that need a small library made of headers only.
 
 Choose something else for:
 
-- **Files that are already compressed**: JPG, PNG, MP4, MP3, ZIP. QOC cannot make them noticeably smaller. The same goes for game textures in BC formats and Ogg sound; we have not measured those yet.
+- **Files that are already compressed**: JPG, PNG, MP4, MP3, ZIP. QOC cannot make them noticeably smaller. The same goes for Ogg sound.
+- **Games made mostly of textures in BC formats.** They do shrink, but no better than with zstd.
 - **Text, source code and ordinary folders.** zstd makes smaller files here, and its quicker modes also unpack faster.
 - **Only photos or only music.** A format made for one kind of data wins, for example FLAC for music.
 - **Many tiny files packed one by one.** Below 4 KB zstd makes smaller files. Pack them together as a folder instead.
@@ -40,7 +41,7 @@ If the `clang++` in your system is older than 19, give the name of a newer one: 
 
 The first configuration downloads the Monocypher library for encryption. Without internet access, add `-DQOC_ENCRYPTION=OFF`.
 
-GCC 14 works too: `cmake -B build/gcc -DCMAKE_CXX_COMPILER=g++-14`. Tested on Linux, not yet on Windows.
+GCC 14 works too: `cmake -B build/gcc -DCMAKE_CXX_COMPILER=g++-14`. Tested on Linux; on Windows it builds with Clang and passes the benchmark.
 
 ## Usage
 
@@ -49,6 +50,7 @@ GCC 14 works too: `cmake -B build/gcc -DCMAKE_CXX_COMPILER=g++-14`. Tested on Li
     qoc compress   file file.qoc -m ultra         # smallest result, slowest
     qoc list       photos.qoc                     # short: l
     qoc decompress photos.qoc where               # short: d
+    qoc compress   assets assets.qoc -m high --single
     qoc decompress photos.qoc where -f photos/cat.png
 
 Modes from the fastest: `fast`, `high`, `max`, `ultra`. All options: `qoc --help`.
@@ -173,6 +175,41 @@ Nine test inputs together: code, a program, records, photos, music, raw video an
 | **qoc ultra** | 24.0% | 4.2 MB/s | 326 MB/s |
 
 The advantage comes from raw pixels, sound, video and records. For code `zstd -19` makes smaller files (17.0% against 20.1% for `qoc high` and 17.3% for `qoc ultra`) and unpacks faster. On the three folders `zstd -19 --long=27` and `qoc ultra` are close: 27.3%, 31.9% and 15.9% against 27.5%, 32.1% and 16.3%. A format made for one kind of data also wins: FLAC packs the test music to 33%, `qoc high` to 45%.
+
+### One file from a folder
+
+Normally files of a folder are packed together, because similar files help each other. The price: to get one file, everything before it in its chain has to be unpacked. With `--single` every file is packed on its own, so any of them comes out at once, but the whole is larger. The format is the same.
+
+Measured on a folder like the ones in games: 1918 files, 183 MB, from the [Godot demo projects](https://github.com/godotengine/godot-demo-projects), with images turned into BC1 and BC3 textures. In memory, one thread, one file of 100–300 chosen at random:
+
+| way of packing | size | typical file (4 KB) | slowest file |
+|---|---|---|---|
+| `high` | 37.0% | 210 ms | 429 ms |
+| `fast` | 42.6% | 8 ms | 30 ms |
+| `high --single` | 44.0% | 0.014 ms | 9 ms |
+| `ultra --single` | 41.7% | 0.012 ms | 4 ms |
+| every file with `zstd -19` | 43.0% | 0.007 ms | 8 ms |
+| every file with zip | 48.5% | 0.016 ms | 11 ms |
+
+By kind of file, each one packed on its own:
+
+| kind | `high` | `ultra` | `zstd -19` | zip |
+|---|---|---|---|---|
+| WAV sound | 46.4% | 44.6% | 63.7% | 72.7% |
+| BC1 and BC3 textures | 37.5% | 35.1% | 36.5% | 40.2% |
+| GLB models | 26.2% | 22.8% | 23.5% | 32.4% |
+| scenes (text) | 18.9% | 18.2% | 16.9% | 18.6% |
+| Ogg sound | 93.7% | 92.2% | 92.3% | 99.6% |
+
+In your own program:
+
+```cpp
+const qoc::File file = qoc::orFail(qoc::open(packed));        // once
+const std::vector<qoc::Entry> entries = qoc::readList(file);  // once: paths, sizes and places
+const qoc::Bytes cat = qoc::orFail(qoc::decodeRange(file, entries[7].start, entries[7].size, 1));
+```
+
+`qoc_bench FOLDER` measures this on your own files.
 
 ### Where the time goes
 

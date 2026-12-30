@@ -39,6 +39,23 @@ void testFolders() {
     const qoc::Bytes packed = qoc::encode(qoc::packFolder(in, [](const fs::path&) { return false; }, skipped), s);
     const qoc::File file = qoc::orFail(qoc::open(packed));
 
+    // Every file on its own: the same content, and no file needs chunks of another one.
+    for (const qoc::Level level : {qoc::Level::Fast, qoc::Level::High, qoc::Level::Ultra}) {
+        const qoc::Bytes data = qoc::packFolder(in, [](const fs::path&) { return false; }, skipped);
+        qoc::Settings one;
+        one.level = level;
+        one.archive = true;
+        one.files = qoc::fileStarts(data);
+        const qoc::Bytes single = qoc::encode(data, one);
+        const qoc::File opened = qoc::orFail(qoc::open(single));
+        expect(qoc::orFail(qoc::decode(single)) == data, "files packed on their own");
+        for (const qoc::Entry& entry : qoc::readList(opened))
+            if (entry.size > 0) expect(opened.chunks[qoc::chainStart(opened, qoc::chunkAt(opened, entry.start))].start == entry.start, "a file starts its own chain");
+        const fs::path target = base / ("single" + std::to_string(static_cast<int>(level)));
+        expect(qoc::extract(opened, target, {"źródło/a/b.txt", "źródło/a.txt"}) == 2, "two distant files");
+        expect(qoc::readFile(target / source / "a" / "b.txt") == files[4].second, "content of a file on its own");
+    }
+
     expect(qoc::extract(file, base / "all", {}) == files.size(), "number of files");
     for (const auto& [name, content] : files) expect(qoc::readFile(base / "all" / source / qoc::toPath(name)) == content, "content of a file");
     expect(fs::is_directory(base / "all" / source / "empty folder"), "empty folder");
