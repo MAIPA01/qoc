@@ -706,12 +706,12 @@ public:
         difference.fill(4 * 16);
     }
 
-    // From now on we learn from another BlockWriter. What we already know stays, but counts little, because
+    // From now on we learn from another BlockWriter. What we already know stays, but counts less, because
     // the new one chooses its blocks differently.
     void startAgain() {
         seen_ = {};
         for (auto& counts : counts_)
-            for (float& count : counts) count *= 0.03f;
+            for (float& count : counts) count *= 0.3f;
     }
 
     void learn(const BlockWriter& writer) {
@@ -751,7 +751,7 @@ private:
 //   whose length is its cost in bits. We go from the start and remember the cheapest known way
 //   to reach each city. In the end we read the route backwards.
 template <size_t Fixed>
-void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, bool useDiff, bool thorough, std::uint32_t average, BlockWriter& out) {
+void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs& costs, bool useDiff, bool thorough, std::uint32_t average, BlockWriter& out) {
     const View in = segment.data;
     const size_t unit = Fixed ? Fixed : anyUnit, before = segment.before / unit;
     const size_t total = in.size() / unit;
@@ -940,7 +940,15 @@ BlockWriter packSegment(const Segment& segment, const Settings& s, const ChunkSe
     // How much does a unit cost on average, in 1/16 of a bit?
     const size_t quick = std::transform_reduce(greedy.parts().begin(), greedy.parts().end(), size_t{0}, std::plus{}, [](const Bytes& part) { return part.size(); });
     const auto average = static_cast<std::uint32_t>(16 * 8 * quick * c.unit / in.size());
-    planBest<Fixed>(segment, c.unit, diffStep, costs, useDiff, s.level == Level::Ultra, average, best);
+    auto plan = [&](const Segment& part, BlockWriter& out) { planBest<Fixed>(part, c.unit, diffStep, costs, useDiff, s.level == Level::Ultra, average, out); };
+    // The best blocks are different from the quick ones, so we first practice on the beginning, only to learn better costs.
+    Segment beginning = segment;
+    beginning.data = in.first(std::min(in.size() / 8, size_t{128} << 10));
+    beginning.past = 0;
+    BlockWriter practice(beginning.data, c.unit, segment.continues);
+    plan(beginning, practice);
+    costs.startAgain();
+    plan(segment, best);
     best.close();
     return best;
 }
@@ -1281,10 +1289,11 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
         listed.set(i, 1);
     };
     std::vector<Bytes> chunks(pieces.size());
-    inParallel(jobs.size() + linked, s.threads, [&](size_t job) {
-        if (linked && job == 0) return findFar(room, ends, far, s.level == Level::High ? 3 : 2, listReady);
-        const auto [i, k] = jobs[job - linked];
-        if (linked) listed.waitFor(i, 1);
+    const bool search = jobs.size() > 1;  // a segment does not see distant repeats by itself, even in the same chunk
+    inParallel(jobs.size() + search, s.threads, [&](size_t job) {
+        if (search && job == 0) return findFar(linked ? View(room) : data[0], ends, far, s.level == Level::High ? 3 : 2, listReady);
+        const auto [i, k] = jobs[job - search];
+        if (search) listed.waitFor(i, 1);
         const ChunkSettings& c = pieces[i].settings;
         const size_t start = segmentStart(i, k), end = k + 1 == written[i].size() ? pieces[i].size : segmentStart(i, k + 1);
         // Without the data right before the segment, its start would not know short repeats. Only ultra mode

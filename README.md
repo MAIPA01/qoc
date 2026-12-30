@@ -10,19 +10,17 @@ QOC is at its best with raw, uncompressed data full of numbers: pixels, sound, v
 
 It is a good choice for:
 
-- **Games and programs** that keep a mix of raw assets in one package. If the game loads files one at a time, pack with `--single`: see [one file from a folder](#one-file-from-a-folder).
-- **Measurements and simulations**: records from sensors, scientific arrays, binary logs. Our test records shrink to 12%, while `zstd --ultra -22` stops at 31%.
+- **Games and programs** that keep a mix of raw assets in one package. If the game loads files one at a time, pack with `--single`: see [one file from a folder](#one-file-from-a-folder). On our test folder it made smaller files than `zstd -19`, thanks to WAV sound and, by a little, textures in BC formats.
+- **Measurements and simulations**: records from sensors, scientific arrays, binary logs of any size. Our test records shrink to 12%, while `zstd --ultra -22` stops at 31%.
 - **Learning.** The whole format fits on three pages, and the code is short and commented.
 - **Your own projects** in C++ that need a small library made of headers only.
 
 Choose something else for:
 
 - **Files that are already compressed**: JPG, PNG, MP4, MP3, ZIP. QOC cannot make them noticeably smaller. The same goes for Ogg sound.
-- **Games made mostly of textures in BC formats.** They do shrink, but no better than with zstd.
 - **Text, source code and ordinary folders.** zstd makes smaller files here, and its quicker modes also unpack faster.
 - **Only photos or only music.** A format made for one kind of data wins, for example FLAC for music.
 - **Many tiny files packed one by one.** Below 4 KB zstd makes smaller files. Pack them together as a folder instead.
-- **Data larger than your memory.** The program keeps the whole input and the whole result in memory.
 - **Important backups.** The format is new, may still change, and only this program can read it.
 
 See [how it compares with other programs](#how-it-compares-with-other-programs) for the numbers.
@@ -50,10 +48,15 @@ GCC 14 works too: `cmake -B build/gcc -DCMAKE_CXX_COMPILER=g++-14`. Tested on Li
     qoc compress   file file.qoc -m ultra         # smallest result, slowest
     qoc list       photos.qoc                     # short: l
     qoc decompress photos.qoc where               # short: d
-    qoc compress   assets assets.qoc -m high --single
+    qoc compress   assets assets.qoc -m high --single   # for quick access to single files
+    qoc compress   huge huge.qoc -m high --block 32M    # for a computer with little memory
     qoc decompress photos.qoc where -f photos/cat.png
 
 Modes from the fastest: `fast`, `high`, `max`, `ultra`. All options: `qoc --help`.
+
+## Memory
+
+The program reads, packs and writes the data in blocks of 256 MB, so files and folders may be larger than your memory. Packing 1.9 GB took 0.9 GB of memory in `high` on 2 threads, and unpacking took 0.45 GB or less. `ultra` needs about 50 MB more for every thread. With `--block 32M` packing took 0.2 GB, and the result was larger: 27.8% instead of 22.7%.
 
 ## Files
 
@@ -62,6 +65,7 @@ Modes from the fastest: `fast`, `high`, `max`, `ultra`. All options: `qoc --help
 | `src/include/qoc/qoc.hpp` | the format and unpacking, start reading here |
 | `src/include/qoc/qoc_encode.hpp` | packing |
 | `src/include/qoc/qoc_archive.hpp` | folders |
+| `src/include/qoc/qoc_disk.hpp` | packed files that stay on the disk, packages |
 | `src/include/qoc/qoc_crypt.hpp` | encryption with a password |
 | `src/include/qoc/huffman.hpp` | making bytes shorter with Huffman codes, with a detailed description |
 | `src/include/qoc/bytes.hpp` | reading and writing numbers, checksum |
@@ -104,13 +108,13 @@ The data is cut into pieces of 1 MB (2 MB in `fast` and `high`). For each piece 
 1. Take a small sample: 4 slices of 8 KB, spread evenly over the piece.
 2. Pack the sample in `fast` mode with units of 1, 2, 3, 4 and 8 bytes.
 3. Look for a step: test distances of up to 8192 units and count how often a unit differs only slightly from the one that far back. In an image this finds the pixel above.
-4. Try the step, the filters for x86 and 64-bit ARM programs, and the delta filter. The delta stride is the distance of 1 to 64 bytes with the smallest average difference; the step found above is tried as well.
+4. Try the step, the filters for x86 and 64-bit ARM programs, and the delta filter. Try separating the parts of blocks, as in textures and arrays of numbers, if the bytes of each part look much more alike than all bytes together. The delta stride is the distance of 1 to 64 bytes with the smallest average difference; the step found above is tried as well.
 5. If the best unit is 3 or 4 bytes, try the unit byte filter: subtract one byte of each unit from the two next to it, and then also the unit one step back. If delta with an even stride wins, try 16-bit prediction, which guesses each number from the two before it.
 6. If the best results are close, compare up to 3 of them again on a larger sample: 8 slices of 32 KB (16 KB in `fast`).
 
 The encoder never looks at the type, name or header of a file. Every filter is only an operation on bytes, and the one that makes the sample smallest wins. The unit byte filter often wins for pixels and 16-bit prediction for sound, but the encoder does not know that. File extensions only decide the order of files in a folder.
 
-A piece that is mostly a distant repeat of earlier data goes back to the default unit without a filter, because a filter would change its bytes and they would no longer match. The sample cannot show that either.
+A piece of which more than a quarter repeats from far away takes the settings of the place it repeats, because with different ones the bytes would no longer match. The sample cannot show that either. If many repeats still join pieces with different settings, both go back to the default ones.
 
 Anything other than the default unit without a filter must win by at least 3%, because samples can mislead. The x86 filter needs 11%: it breaks long repeats between similar programs, and a sample cannot show that.
 
@@ -118,7 +122,7 @@ Anything other than the default unit without a filter must win by at least 3%, b
 
 A new chunk starts with an empty memory for short repeats, so splitting has a price. A piece joins the previous area if that area's settings are at most about 6% worse for it than its own. Areas larger than the chunk limit are then split into equal parts, so that all threads get the same amount of work. The limit is 4 MB, or 8 MB for `ultra` and for folders in `fast`.
 
-Except in `fast`, chunks are linked: a chunk may copy from the chunks before it, up to 256 MB at a time. This keeps many threads busy without losing distant repeats. Distances take 1, 2 or 4 bytes.
+Except in `fast`, chunks are linked: a chunk may copy from the chunks before it in the same block of 256 MB. This keeps many threads busy without losing distant repeats. Distances take 1, 2 or 4 bytes.
 
 ### 3. Find repeats
 
@@ -127,9 +131,11 @@ Except in `fast`, chunks are linked: a chunk may copy from the chunks before it,
 | `fast` | one hash table that remembers the last place with the same first bytes; takes growing steps when nothing matches |
 | `high` | tables for the first 3, 4 and 8 bytes, plus links to up to 16 older places; also takes growing steps, but later than `fast` |
 | `max` | the same kind of tables, but larger; what makes it better is mostly how it chooses the blocks (step 4) |
-| `ultra` | a binary tree sorted by content, up to 24 steps deep; it also covers the last 2 MB before the chunk |
+| `ultra` | a binary tree sorted by content, up to 24 steps deep; it also covers the last 2 MB before the segment |
 
-These searches only look inside one chunk. Long repeats from earlier chunks are found by a separate, very fast pass over all linked chunks. It remembers about every fourth place, chosen by content instead of position, so two copies of the same data always share remembered places. In a folder, files are sorted by extension, which puts similar data close together.
+Several threads work on one chunk: each takes a segment of 1 MB (2 MB in `ultra`). Before that it reads the 512 KB before the segment (2 MB in `ultra`), so that short repeats at its start are not lost. `fast` does not divide chunks. The result does not depend on the number of threads.
+
+These searches do not look further. Long repeats from far away are found by a separate, very fast pass over all linked chunks. It remembers about every fourth place (every eighth in `high`), chosen by content instead of position, so two copies of the same data always share remembered places. In a folder, files are sorted by extension, which puts similar data close together.
 
 Walking down the tree compares the current data with places that are more and more similar, so long matches are found in a few steps. Most of that time is spent waiting for memory. The encoder therefore runs 32 searches at once and advances them in turn. Two searches in the same tree never overlap.
 
@@ -139,7 +145,7 @@ Walking down the tree compares the current data with places that are more and mo
 
 `max` and `ultra` look for the cheapest sequence of blocks, like the shortest route on a map. Positions are cities, blocks are roads, and the length of a road is its cost in bits:
 
-1. Pack the chunk in `fast` mode and count the bytes in each stream. A frequent byte is cheap, a rare one is expensive.
+1. Pack the segment in `fast` mode and count the bytes in each stream. A frequent byte is cheap, a rare one is expensive. Then practice on the first 128 KB to learn costs that suit the better blocks.
 2. Go through the data in windows of 16384 units. At each position try DATA, DIFF, COPY with one of the two remembered distances and every COPY the search finds, also shortened ones. Keep only the cheapest way to reach each position.
 3. Read the best route backwards and write its blocks.
 4. Count the bytes just written and update the costs, so they follow the data. Older counts slowly fade.
@@ -169,12 +175,12 @@ Nine test inputs together: code, a program, records, photos, music, raw video an
 | brotli -9 | 31.6% | 3.8 MB/s | 283 MB/s |
 | xz -6 | 28.0% | 2.1 MB/s | 68 MB/s |
 | RAR solid | 26.5% | 7.2 MB/s | 181 MB/s |
-| **qoc fast** | 32.4% | 48 MB/s | 308 MB/s |
-| **qoc high** | 26.3% | 20 MB/s | 357 MB/s |
-| **qoc max** | 24.8% | 8.3 MB/s | 329 MB/s |
-| **qoc ultra** | 24.0% | 4.2 MB/s | 326 MB/s |
+| **qoc fast** | 32.4% | 50 MB/s | 308 MB/s |
+| **qoc high** | 26.4% | 20 MB/s | 357 MB/s |
+| **qoc max** | 24.9% | 7.9 MB/s | 329 MB/s |
+| **qoc ultra** | 24.2% | 3.1 MB/s | 326 MB/s |
 
-The advantage comes from raw pixels, sound, video and records. For code `zstd -19` makes smaller files (17.0% against 20.1% for `qoc high` and 17.3% for `qoc ultra`) and unpacks faster. On the three folders `zstd -19 --long=27` and `qoc ultra` are close: 27.3%, 31.9% and 15.9% against 27.5%, 32.1% and 16.3%. A format made for one kind of data also wins: FLAC packs the test music to 33%, `qoc high` to 45%.
+The advantage comes from raw pixels, sound, video and records. For code `zstd -19` makes smaller files (17.0% against 20.2% for `qoc high` and 17.5% for `qoc ultra`) and unpacks faster. On the three folders `zstd -19 --long=27` and `qoc ultra` are close: 27.3%, 31.9% and 15.9% against 27.6%, 32.2% and 16.6%. A format made for one kind of data also wins: FLAC packs the test music to 33%, `qoc high` to 45%.
 
 ### One file from a folder
 
@@ -184,10 +190,10 @@ Measured on a folder like the ones in games: 1918 files, 183 MB, from the [Godot
 
 | way of packing | size | typical file (4 KB) | slowest file |
 |---|---|---|---|
-| `high` | 37.0% | 210 ms | 429 ms |
-| `fast` | 42.6% | 8 ms | 30 ms |
-| `high --single` | 44.0% | 0.014 ms | 9 ms |
-| `ultra --single` | 41.7% | 0.012 ms | 4 ms |
+| `high` | 33.4% | 217 ms | 404 ms |
+| `fast` | 42.6% | 14 ms | 36 ms |
+| `high --single` | 42.7% | 0.011 ms | 1.3 ms |
+| `ultra --single` | 40.9% | 0.012 ms | 2.1 ms |
 | every file with `zstd -19` | 43.0% | 0.007 ms | 8 ms |
 | every file with zip | 48.5% | 0.016 ms | 11 ms |
 
@@ -195,19 +201,24 @@ By kind of file, each one packed on its own:
 
 | kind | `high` | `ultra` | `zstd -19` | zip |
 |---|---|---|---|---|
-| WAV sound | 46.4% | 44.6% | 63.7% | 72.7% |
-| BC1 and BC3 textures | 37.5% | 35.1% | 36.5% | 40.2% |
-| GLB models | 26.2% | 22.8% | 23.5% | 32.4% |
-| scenes (text) | 18.9% | 18.2% | 16.9% | 18.6% |
-| Ogg sound | 93.7% | 92.2% | 92.3% | 99.6% |
+| WAV sound | 46.4% | 44.7% | 63.7% | 72.7% |
+| BC1 and BC3 textures | 35.4% | 33.8% | 36.5% | 40.2% |
+| GLB models | 26.2% | 22.7% | 23.5% | 32.4% |
+| scenes (text) | 18.9% | 18.0% | 16.9% | 18.6% |
+| Ogg sound | 93.3% | 92.4% | 92.3% | 99.6% |
 
 In your own program:
 
 ```cpp
-const qoc::File file = qoc::orFail(qoc::open(packed));        // once
+#include <qoc/qoc_disk.hpp>
+
+qoc::DiskSource source("assets.qoc");
+const qoc::DiskFile file(source);                             // once; only the headers of chunks go to memory
 const std::vector<qoc::Entry> entries = qoc::readList(file);  // once: paths, sizes and places
-const qoc::Bytes cat = qoc::orFail(qoc::decodeRange(file, entries[7].start, entries[7].size, 1));
+const qoc::Bytes cat = file.unpack(entries[7].start, entries[7].size, 1);  // reads only what it needs from the disk
 ```
+
+A `DiskFile` may be used by one thread at a time. If the whole package is in memory, use `qoc::open` and `qoc::decodeRange` instead.
 
 `qoc_bench FOLDER` measures this on your own files.
 
