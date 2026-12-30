@@ -39,6 +39,18 @@ constexpr size_t defaultChunk(Level level) { return level == Level::Ultra ? 8u <
 constexpr size_t chainSize = 256u << 20;
 constexpr size_t border = 48;  // chunks start only every this many bytes, so as not to cut a unit or a block of a texture
 
+// Several threads pack one chunk: each takes a segment of about `size` bytes and first gets to know `past` bytes before it.
+// The result does not depend on the number of threads. Fast mode does not divide chunks, because it finds only the last
+// repeat of every kind, and a short `past` would hide the distant ones.
+struct SegmentSizes {
+    size_t size, past;
+};
+constexpr SegmentSizes segmentSizes(Level level) {
+    if (level == Level::Fast) return {maxChunk, 0};
+    if (level == Level::Ultra) return {2 << 20, 2 << 20};
+    return {1 << 20, 512 << 10};
+}
+
 struct Settings {
     size_t unit = 1;               // default unit: a chunk uses another one only if it clearly helps
     bool forceUnit = false;        // true: every chunk uses exactly `unit`
@@ -114,13 +126,17 @@ private:
 //                    from each place to older and older ones. The tables are larger in max.
 class History {
 public:
-    History(View in, size_t unit, Level level)
-        : in_(in), unit_(unit), ring_(level == Level::Fast ? 0 : level == Level::High ? 1 << 16 : 1 << 18), near_(in, unit, 3, ring_ ? 1 << 14 : 1 << 1, 0),
+    // The first `past` units are data before the segment: we search in them, but not for them.
+    History(View in, size_t unit, size_t past, Level level)
+        : in_(in), unit_(unit), past_(past), ring_(level == Level::Fast ? 0 : level == Level::High ? 1 << 16 : 1 << 18), near_(in, unit, 3, ring_ ? 1 << 14 : 1 << 1, 0),
           far_(in, unit, level == Level::Fast && unit > 1 ? 2 * unit : level == Level::High ? 4 : 5, level == Level::Max ? 1 << 17 : 1 << 16, 0),
-          distant_(in, unit, 8, ring_ ? 1 << 18 : 1 << 1, 0), older_(ring_) {}
+          distant_(in, unit, 8, ring_ ? 1 << 18 : 1 << 1, 0), older_(ring_) {
+        if (ring_ == 0) for (size_t pos = 0; pos < past && pos * unit + 8 <= in.size(); ++pos) far_[pos] = static_cast<std::uint32_t>(pos);
+    }
 
     // Calls visit(distance) for similar places as long as visit returns true.
     void search(size_t pos, auto&& visit) {
+        pos += past_;
         if (pos * unit_ + 8 > in_.size()) return;
         const auto now = static_cast<std::uint32_t>(pos);
         auto tryPlace = [&](std::uint32_t old) {
@@ -159,7 +175,7 @@ private:
     }
 
     View in_;
-    size_t unit_;
+    size_t unit_, past_;
     size_t ring_;  // `older_` remembers this many last places
     LastPlaces near_, far_, distant_;
     std::vector<std::uint32_t> older_;
@@ -277,7 +293,7 @@ private:
 
     // One step down the tree. Returns false when the search is over.
     bool step(Walk& walk) {
-        if (walk.old == none || walk.steps++ == depth) {
+        if (walk.old == none || walk.steps++ == (walk.pos < past_ ? depth / 2 : depth)) {  // less effort for the data before the segment
             *walk.link[0] = *walk.link[1] = none;
             return false;
         }
@@ -313,8 +329,8 @@ struct FarCopy {
     bool waits = false;  // unpacking would have to wait long for another thread
 };
 
-// Looks for long repeats in the whole chain of chunks, very quickly. It remembers about every fourth place, chosen
-// not by position but by content: where the hash of the next 8 bytes starts with two zeros. Two equal
+// Looks for long repeats in the whole chain of chunks, very quickly. It remembers only some places, chosen not by
+// position but by content: where the hash of the next 8 bytes starts with `sparse` zeros in binary. Two equal
 // copies therefore have the same places remembered, wherever they lie.
 // We skip near repeats, because the more thorough History and Tree find them.
 // Every chunk has a list of its own. When it is ready, we call ready(k), and another thread may start packing
@@ -323,9 +339,9 @@ struct FarCopy {
 // Unpacking: threads restore several chunks at once, each a little behind the previous one. A copy from the end
 // of an earlier chunk to the start of the next one means waiting until the former is almost finished. So we mark
 // copies that would mean waiting for more than a quarter of a chunk, and prefer an older place to them.
-inline void findFar(View in, std::span<const size_t> ends, std::span<std::vector<FarCopy>> found, auto&& ready) {
+inline void findFar(View in, std::span<const size_t> ends, std::span<std::vector<FarCopy>> found, int sparse, auto&& ready) {
     constexpr size_t near = 1 << 16, shortest = 16;
-    const size_t places = std::bit_ceil(std::clamp<size_t>(in.size() / 8, 1 << 10, 1 << 22));
+    const size_t places = std::bit_ceil(std::clamp<size_t>(in.size() >> (sparse + 1), 1 << 10, 1 << 22));
     constexpr std::uint32_t none = ~std::uint32_t{0};
     // For every hash: the last place, and the last place in an earlier chunk.
     struct Places { std::uint32_t last = none, earlier = none; };
@@ -353,8 +369,8 @@ inline void findFar(View in, std::span<const size_t> ends, std::span<std::vector
         size_t count = 0;
         for (size_t pos = start; pos < std::min(start + block, end); ++pos) {
             const std::uint64_t hash = load<std::uint64_t>(&in[pos]) * 0x9E3779B185EBCA87u;
-            samples[count] = {static_cast<std::uint32_t>(pos), static_cast<std::uint32_t>(hash >> 38 & (places - 1))};
-            count += hash >> 62 == 0;
+            samples[count] = {static_cast<std::uint32_t>(pos), static_cast<std::uint32_t>(hash >> 32 & (places - 1))};
+            count += hash >> (64 - sparse) == 0;
         }
         for (size_t i = 0; i < count; ++i) prefetch(&table[samples[i].slot]);
         for (size_t i = 0; i < count; ++i) {
@@ -382,12 +398,15 @@ inline void findFar(View in, std::span<const size_t> ends, std::span<std::vector
     while (chunk < ends.size()) ready(chunk++);
 }
 
-// The data of one chunk and what it knows about earlier chunks of the chain.
+// The data one thread packs: a chunk or a piece of it. And what it knows about earlier data of the chain.
 struct Segment {
     View data;
     size_t before = 0;  // how many bytes of the chain lie before it
     std::span<const FarCopy> far;
     size_t past = 0;  // how many of those bytes to search thoroughly as well
+    bool continues = false;  // the segment is not the first one of its chunk
+
+    View withPast() const { return {data.data() - past, data.size() + past}; }
 
     // How many units from `pos` on does a distant repeat cover? `pos` may only grow. The distance is in units too.
     size_t farCount(size_t pos, size_t unit, size_t& distance) {
@@ -454,13 +473,16 @@ struct Packed {
     bool splitFresh = false;
 };
 
-// Writes the blocks of a chunk one after another. `Fixed` is the unit size known at
-// compile time (faster code) or 0.
-template <size_t Fixed>
+// Writes the blocks of a segment one after another.
 class BlockWriter {
 public:
     // `splitGain`: how much of the chunk 16 streams have to save for us to use them.
-    BlockWriter(View in, size_t unit, double splitGain = 0) : in_(in), unit_(unit), splitGain_(splitGain) { to(Tags).reserve(in.size() / 2); }
+    // `continues`: earlier segments of the same chunk are written by other writers, see add.
+    BlockWriter() = default;
+    BlockWriter(View in, size_t unit, bool continues, double splitGain = 0) : in_(in), unit_(unit), continues_(continues), splitGain_(splitGain) {
+        to(Tags).reserve(in.size() / 2);
+        if (continues) lastDistance_ = secondDistance_ = unknown;
+    }
 
     size_t position() const { return pos_; }
     size_t lastDistance() const { return lastDistance_; }  // the distance of the previous COPY
@@ -485,9 +507,9 @@ public:
         }
         if (block.tag == Diff) {
             putCount(Diff | (block.distance != 1) << 4, block.count, 15);
-            const Byte* now = in_.data() + pos_ * unit();
-            const Byte* old = now - block.distance * unit();
-            const size_t bytes = block.count * unit();
+            const Byte* now = in_.data() + pos_ * unit_;
+            const Byte* old = now - block.distance * unit_;
+            const size_t bytes = block.count * unit_;
             auto difference = [&](size_t i) { return i < bytes ? static_cast<Byte>(now[i] - old[i] + 8) : 0; };
             for (size_t i = 0; i < bytes; i += 2) put(to(Differences), difference(i) | difference(i + 1) << 4, 1);
         }
@@ -495,9 +517,28 @@ public:
         dataStart_ = pos_;
     }
 
-    Packed finish() {
+    // Call after the last block.
+    void close() {
         writeData();
-        putFresh(pos_ * unit(), in_.size() - pos_ * unit());  // the rest, if the unit does not divide the chunk
+        putFresh(pos_ * unit_, in_.size() - pos_ * unit_);  // the rest, if the unit does not divide the chunk
+    }
+
+    // Adds the blocks of the next segment of the same chunk. Both have to be closed.
+    void add(const BlockWriter& next) {
+        for (size_t p = 0; p < partCount; ++p) {
+            View from = next.parts_[p];
+            if (p == Tags && afterData_ && !from.empty()) {  // the first block of `next` turns out to stand after a DATA
+                put(to(TagsAfterData), from[0], 1);
+                from = from.subspan(1);
+            }
+            append(parts_[p], from);
+        }
+        append(neighbours_, next.neighbours_);
+        afterData_ = next.afterData_;
+    }
+
+    // Call after `close`.
+    Packed finish() const {
         Packed packed;
         for (size_t p = 0; p < Fresh; ++p) huffman::pack(parts_[p], packed.content);
 
@@ -527,7 +568,6 @@ public:
     }
 
 private:
-    size_t unit() const { return Fixed ? Fixed : unit_; }
     Bytes& to(Part part) { return parts_[part]; }
 
     // The first byte of a block with the number of units. `field` is the largest number in the field: 31 or 15.
@@ -538,37 +578,39 @@ private:
     }
     void putFresh(size_t start, size_t size) {
         append(to(Fresh), in_.subspan(start, size));
-        const size_t missing = start < unit() ? std::min(size, unit() - start) : 0;  // the first unit has no neighbour
+        const size_t missing = !continues_ && start < unit_ ? std::min(size, unit_ - start) : 0;  // the first unit has no neighbour
         neighbours_.resize(neighbours_.size() + missing, 0);
-        if (size > missing) append(neighbours_, in_.subspan(start + missing - unit(), size - missing));
+        if (size > missing) append(neighbours_, View(in_.data() + start + missing - unit_, size - missing));  // in a later segment this may start before it
     }
     void writeData() {
         while (dataStart_ < pos_) {
             const size_t n = std::min(pos_ - dataStart_, maxData);
             put(to(afterData_ ? TagsAfterData : Tags), Data | (n - 1), 1);
             afterData_ = true;
-            putFresh(dataStart_ * unit(), n * unit());
+            putFresh(dataStart_ * unit_, n * unit_);
             dataStart_ += n;
         }
     }
 
     View in_;
-    size_t unit_;
-    double splitGain_;
+    size_t unit_ = 1;
+    bool continues_ = false;
+    double splitGain_ = 0;
     std::array<Bytes, partCount> parts_;
     Bytes neighbours_;
+    static constexpr std::uint32_t unknown = ~std::uint32_t{0};  // the decoder knows a distance here, but we do not
     size_t pos_ = 0, dataStart_ = 0, lastDistance_ = 1, secondDistance_ = 1;
     bool afterData_ = false;
 };
 
 // Fast and high modes: takes the block that saves the most bytes at each position.
 template <size_t Fixed>
-void planGreedy(Segment segment, size_t anyUnit, size_t diffStep, bool strong, BlockWriter<Fixed>& out) {
+void planGreedy(Segment segment, size_t anyUnit, size_t diffStep, bool strong, BlockWriter& out) {
     const View in = segment.data;
     const size_t unit = Fixed ? Fixed : anyUnit, before = segment.before / unit;
     const size_t total = in.size() / unit;  // positions and lengths are in units
     const Byte* data = in.data();
-    History history(in, unit, strong ? Level::High : Level::Fast);
+    History history(segment.withPast(), unit, segment.past / unit, strong ? Level::High : Level::Fast);
 
     constexpr size_t goodEnough = 64;  // with a copy of this many bytes we do not look for a longer one
 
@@ -664,11 +706,15 @@ public:
         difference.fill(4 * 16);
     }
 
-    // From now on we learn from another BlockWriter. What we already know stays.
-    void startAgain() { seen_ = {}; }
+    // From now on we learn from another BlockWriter. What we already know stays, but counts little, because
+    // the new one chooses its blocks differently.
+    void startAgain() {
+        seen_ = {};
+        for (auto& counts : counts_)
+            for (float& count : counts) count *= 0.03f;
+    }
 
-    template <size_t Fixed>
-    void learn(const BlockWriter<Fixed>& writer) {
+    void learn(const BlockWriter& writer) {
         for (auto& counts : counts_) {
             // Old bytes count less and less, because the data may change.
             const float all = std::accumulate(counts.begin(), counts.end(), 0.0f);
@@ -705,7 +751,7 @@ private:
 //   whose length is its cost in bits. We go from the start and remember the cheapest known way
 //   to reach each city. In the end we read the route backwards.
 template <size_t Fixed>
-void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, bool useDiff, bool thorough, std::uint32_t average, BlockWriter<Fixed>& out) {
+void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, bool useDiff, bool thorough, std::uint32_t average, BlockWriter& out) {
     const View in = segment.data;
     const size_t unit = Fixed ? Fixed : anyUnit, before = segment.before / unit;
     const size_t total = in.size() / unit;
@@ -713,8 +759,8 @@ void planBest(Segment segment, size_t anyUnit, size_t diffStep, Costs costs, boo
     // Ultra mode searches with a tree: it finds almost everything, but takes long. Tables are enough for max mode.
     std::optional<Tree> tree;
     std::optional<History> history;
-    if (thorough) tree.emplace(View(in.data() - segment.past, in.size() + segment.past), unit, segment.past / unit);
-    else history.emplace(in, unit, Level::Max);
+    if (thorough) tree.emplace(segment.withPast(), unit, segment.past / unit);
+    else history.emplace(segment.withPast(), unit, segment.past / unit, Level::Max);
 
     // We also skip a position that is only this much more expensive than the next one: at most 2 bits and no more than one unit costs.
     const std::uint32_t closeEnough = thorough ? 0 : std::min<std::uint32_t>(2 * 16, average);
@@ -870,40 +916,40 @@ inline View filterChunk(View in, const ChunkSettings& c, Bytes& room) {
     return room;
 }
 
-// Packs one filtered chunk and hands the finished BlockWriter to use(writer).
+// Packs one segment of filtered data. `Fixed` is the unit size known at compile time (faster code) or 0.
 template <size_t Fixed>
-void packSegment(const Segment& segment, const Settings& s, const ChunkSettings& c, auto&& use) {
+BlockWriter packSegment(const Segment& segment, const Settings& s, const ChunkSettings& c) {
     const View in = segment.data;
     const bool usedStep = c.filter == Filter::Delta || c.filter == Filter::UnitByteStep || c.filter == Filter::Predict16 || c.filter == Filter::Parts;
     const size_t diffStep = usedStep ? 1 : c.step;  // these filters have already used the step
 
     const bool route = s.level >= Level::Max;  // look for the cheapest route?
     // 16 streams unpack more slowly, so the faster modes only use them for a clear gain.
-    BlockWriter<Fixed> greedy(in, c.unit, 0.02);
-    planGreedy(segment, c.unit, diffStep, s.level == Level::High, greedy);
-    if (!route) return use(greedy);
+    BlockWriter greedy(in, c.unit, segment.continues, 0.02);
+    planGreedy<Fixed>(segment, c.unit, diffStep, s.level == Level::High, greedy);
+    greedy.close();
+    if (!route) return greedy;
 
     // We learn the costs of bytes from a quick packing of the same data.
     Costs costs;
     costs.learn(greedy);
     costs.startAgain();
-    BlockWriter<Fixed> best(in, c.unit);
+    BlockWriter best(in, c.unit, segment.continues);
     // DIFF takes long to compute, so we skip it if the quick packing hardly used it.
     const bool useDiff = greedy.parts()[Differences].size() * 200 > in.size();
     // How much does a unit cost on average, in 1/16 of a bit?
     const size_t quick = std::transform_reduce(greedy.parts().begin(), greedy.parts().end(), size_t{0}, std::plus{}, [](const Bytes& part) { return part.size(); });
     const auto average = static_cast<std::uint32_t>(16 * 8 * quick * c.unit / in.size());
-    planBest(segment, c.unit, diffStep, costs, useDiff, s.level == Level::Ultra, average, best);
-    use(best);
+    planBest<Fixed>(segment, c.unit, diffStep, costs, useDiff, s.level == Level::Ultra, average, best);
+    best.close();
+    return best;
 }
 
 // Packs data that has nothing to do with any earlier data.
 inline Packed encodeBlocks(View in, const Settings& s, const ChunkSettings& c) {
     Bytes room;
-    Packed packed;
     const Segment all{filterChunk(in, c, room), 0, {}};
-    withUnit(c.unit, [&]<size_t Fixed>() { packSegment<Fixed>(all, s, c, [&](auto& writer) { packed = writer.finish(); }); });
-    return packed;
+    return withUnit(c.unit, [&]<size_t Fixed>() { return packSegment<Fixed>(all, s, c); }).finish();
 }
 
 // Which stride suits the delta filter? The one with the smallest average difference between bytes:
@@ -1078,7 +1124,7 @@ struct Piece {
 };
 
 // A sample does not show distant repeats, and a filter breaks them: it changes bytes, so they no longer match earlier ones.
-// So a piece of which more than half repeats from far away takes the settings of the place it repeats.
+// So a piece of which more than a quarter repeats from far away takes the settings of the place it repeats.
 inline void keepRepeats(View in, std::span<Piece> pieces, const Settings& s) {
     const ChunkSettings plain{s.unit};
     auto changesBytes = [&](const Piece& piece) { return piece.settings.filter != Filter::None || piece.settings.unit != plain.unit; };
@@ -1092,19 +1138,32 @@ inline void keepRepeats(View in, std::span<Piece> pieces, const Settings& s) {
         std::vector<size_t> ends;
         for (const Piece& piece : group) ends.push_back(piece.start + piece.size - begin);
         std::vector<std::vector<FarCopy>> found(group.size());
-        findFar(in.subspan(begin, ends.back()), ends, found, [](size_t) {});
+        findFar(in.subspan(begin, ends.back()), ends, found, 5, [](size_t) {});
+        // Calls use(source, size) for the repeats of piece number i, with the number of the piece they come from.
+        auto repeatsOf = [&](size_t i, auto&& use) {
+            for (const FarCopy& copy : found[i]) {
+                size_t from = std::max(copy.start, ends[i] - group[i].size) - copy.distance;
+                const size_t to = std::min(copy.end, ends[i]) - copy.distance;
+                for (auto k = static_cast<size_t>(std::ranges::upper_bound(ends, from) - ends.begin()); from < to; from = ends[k++]) use(k, std::min(to, ends[k]) - from);
+            }
+        };
         for (size_t i = 0; i < group.size(); ++i) {
             std::vector<size_t> repeated(i + 1);  // how much comes from each earlier piece
-            for (const FarCopy& copy : found[i]) {
-                const size_t start = std::max(copy.start, ends[i] - group[i].size);
-                repeated[static_cast<size_t>(std::ranges::upper_bound(ends, start - copy.distance) - ends.begin())] += std::min(copy.end, ends[i]) - start;
-            }
-            if (std::accumulate(repeated.begin(), repeated.end(), size_t{0}) <= group[i].size / 2) continue;
+            repeatsOf(i, [&](size_t source, size_t size) { repeated[source] += size; });
+            if (std::accumulate(repeated.begin(), repeated.end(), size_t{0}) <= group[i].size / 4) continue;
             const Piece& source = group[static_cast<size_t>(std::ranges::max_element(repeated) - repeated.begin())];
             if (source.settings == group[i].settings) continue;
             group[i].settings = source.settings;
             group[i].sampleSize = 0;
         }
+        // Do many repeats still join pieces with different settings? Then both go back to the default ones.
+        std::vector<size_t> lost(group.size());
+        for (size_t i = 0; i < group.size(); ++i)
+            repeatsOf(i, [&](size_t source, size_t size) {
+                if (group[source].settings != group[i].settings) lost[source] += size, lost[i] += size;
+            });
+        for (size_t i = 0; i < group.size(); ++i)
+            if (lost[i] > group[i].size / 4 && changesBytes(group[i])) group[i].settings = plain, group[i].sampleSize = 0;
     });
 }
 
@@ -1196,17 +1255,28 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
         rooms[i] = {};
     });
 
-    // Job 0 looks for distant repeats, and the others pack one chunk each as soon as its list is ready.
+    // Several threads can pack one chunk: each takes a segment, and the last one puts them together.
+    struct Job {
+        size_t chunk, segment;
+    };
+    std::vector<Job> jobs;
+    std::vector<std::vector<BlockWriter>> written(pieces.size());
+    std::vector<std::atomic<size_t>> missing(pieces.size());
+    const SegmentSizes sizes = segmentSizes(s.level);
+    auto segmentStart = [&](size_t i, size_t k) { return pieces[i].size * k / written[i].size() / pieces[i].settings.unit * pieces[i].settings.unit; };
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        const size_t count = (pieces[i].size - 1) / sizes.size + 1;
+        for (size_t k = 0; k < count; ++k) jobs.push_back({i, k});
+        written[i].resize(count);
+        missing[i] = count;
+    }
+
+    // Job 0 looks for distant repeats, and the others pack one segment each as soon as the list of its chunk is ready.
     std::vector<std::vector<FarCopy>> far(pieces.size());
     std::vector<size_t> ends;
     for (const Piece& piece : pieces) ends.push_back(piece.start + piece.size - begin);
     Progress listed(pieces.size());
-    std::vector<Bytes> chunks(pieces.size());
-    inParallel(pieces.size() + linked, s.threads, [&](size_t job) {
-        if (linked && job == 0) return findFar(room, ends, far, [&](size_t k) { listed.set(k, 1); });
-        const size_t i = job - linked;
-        if (linked) listed.waitFor(i, 1);
-        const size_t start = pieces[i].start - begin;
+    auto listReady = [&](size_t i) {
         // High and max modes do not use copies that would make threads wait for each other when unpacking,
         // unless the file would grow clearly without them. Ultra mode takes everything.
         if (s.level < Level::Ultra) {
@@ -1214,15 +1284,27 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
             for (const FarCopy& copy : far[i]) if (copy.waits) waiting += std::min(copy.end, ends[i]) - copy.start;
             if (waiting < pieces[i].size / 20) std::erase_if(far[i], [](const FarCopy& copy) { return copy.waits; });
         }
+        listed.set(i, 1);
+    };
+    std::vector<Bytes> chunks(pieces.size());
+    inParallel(jobs.size() + linked, s.threads, [&](size_t job) {
+        if (linked && job == 0) return findFar(room, ends, far, s.level == Level::High ? 3 : 2, listReady);
+        const auto [i, k] = jobs[job - linked];
+        if (linked) listed.waitFor(i, 1);
         const ChunkSettings& c = pieces[i].settings;
-        // Ultra mode also searches the last 2 MB before the chunk thoroughly; otherwise the start of the chunk would not know short repeats.
-        const size_t past = s.level == Level::Ultra && start % c.unit == 0 ? std::min<size_t>(start, 2 << 20) / c.unit * c.unit : 0;
-        const Segment segment{data[i], start, far[i], past};
-        withUnit(c.unit, [&]<size_t Fixed>() {
-            packSegment<Fixed>(segment, s, c, [&](auto& writer) {
-                chunks[i] = finishChunk(in.subspan(pieces[i].start, pieces[i].size), data[i], c, i > 0, writer.finish());
-            });
-        });
+        const size_t start = segmentStart(i, k), end = k + 1 == written[i].size() ? pieces[i].size : segmentStart(i, k + 1);
+        // Without the data right before the segment, its start would not know short repeats. Only ultra mode
+        // also uses the end of the previous chunk, because then threads that unpack have to wait for each other.
+        const size_t before = pieces[i].start - begin + start, known = s.level == Level::Ultra && (before - start) % c.unit == 0 ? before : start;
+        const Segment segment{data[i].subspan(start, end - start), before, far[i], std::min(known, sizes.past) / c.unit * c.unit, k > 0};
+        written[i][k] = withUnit(c.unit, [&]<size_t Fixed>() { return packSegment<Fixed>(segment, s, c); });
+        if (--missing[i] > 0) return;
+
+        BlockWriter& all = written[i][0];
+        for (const BlockWriter& next : written[i] | std::views::drop(1)) all.add(next);
+        chunks[i] = finishChunk(in.subspan(pieces[i].start, pieces[i].size), data[i], c, i > 0, all.finish());
+        written[i].clear();
+        written[i].shrink_to_fit();
     });
     for (const Bytes& chunk : chunks) append(out, chunk);
 }
@@ -1252,8 +1334,12 @@ inline Bytes encode(View in, Settings s) {
         const auto chains = splitIntoFiles(in, s);
         std::vector<Bytes> packed(chains.size());
         Settings one = s;
-        one.threads = 1;  // the threads already work on different files
-        inParallel(chains.size(), s.threads, [&](size_t i) { encodeChain(in, chains[i], one, packed[i]); });
+        one.threads = 1;
+        inParallel(chains.size(), s.threads, [&](size_t i) {  // small files: every thread takes one
+            if (chains[i].size() == 1) encodeChain(in, chains[i], one, packed[i]);
+        });
+        for (size_t i = 0; i < chains.size(); ++i)  // large files: all threads together
+            if (chains[i].size() > 1) encodeChain(in, chains[i], s, packed[i]);
         for (const Bytes& chain : packed) append(out, chain);
         return out;
     }
