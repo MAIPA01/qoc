@@ -1,0 +1,18 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+# a static library needs threads in the program too
+find_dependency(Threads)
+
+if(NOT TARGET qoc::qoc_c)
+	include(${CMAKE_CURRENT_LIST_DIR}/qoc_cTargets.cmake)
+endif()
+
+# the package has no components, an asked one is not found
+foreach(_qoc_c_component ${qoc_c_FIND_COMPONENTS})
+	set(qoc_c_FOUND FALSE)
+	set(qoc_c_NOT_FOUND_MESSAGE "Unsupported component: ${_qoc_c_component}")
+endforeach()
+
+check_required_components(qoc_c)

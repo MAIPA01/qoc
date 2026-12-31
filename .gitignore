@@ -19,3 +19,12 @@ __pycache__/
 
 # Patches waiting for `git am`
 /*.patch
+
+# Install, packages, downloaded libraries, reports
+/install/
+/dist/
+/third_party/
+/out/
+/package/
+/coverage_report/
+/docs/html/
