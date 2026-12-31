@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Compares QOC with zstd and RAR on this computer and writes the tables to bench-results.md.
 
-    python tests/bench.py testdata.qoc        test data from an archive (unpacked next to it)
-    python tests/bench.py FOLDER              every file and folder inside becomes one row
-    python tests/bench.py testdata.qoc matplotlib skimage      compare with zstd and RAR only on these
-    python tests/bench.py testdata.qoc --one-file              only: how long does it take to get one file out of a folder?
+    python benchmarks/compare.py testdata.qoc        test data from an archive (unpacked next to it)
+    python benchmarks/compare.py FOLDER              every file and folder inside becomes one row
+    python benchmarks/compare.py testdata.qoc matplotlib skimage      compare with zstd and RAR only on these
+    python benchmarks/compare.py testdata.qoc --one-file              only: how long does it take to get one file out of a folder?
                                                                (written to bench-one-file.md)
 
-Build first: cmake --preset release && cmake --build --preset release
+Build first (on Linux: linux-clang-benchmarks): cmake --preset x64-benchmarks && cmake --build --preset x64-benchmarks
 zstd and RAR are optional: install zstd, tar and WinRAR/rar to have their columns too.
 Only the standard library of Python 3.8 or newer is needed. It takes about 10 to 20 minutes.
 """
@@ -15,8 +15,15 @@ import filecmp, glob, os, platform, random, shutil, subprocess, sys, tarfile, ti
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = '.exe' if os.name == 'nt' else ''
-QOC = os.path.join(ROOT, 'build', 'release', 'src', 'qoc' + EXE)
-BENCH = os.path.join(ROOT, 'build', 'release', 'tests', 'qoc_bench' + EXE)
+
+
+def built(*path):  # the newest one from all presets
+    found = glob.glob(os.path.join(ROOT, 'build', '*', *path) + EXE)
+    return max(found, key=os.path.getmtime) if found else os.path.join(ROOT, 'build', '<preset>', *path) + EXE
+
+
+QOC = built('projects', 'cli', 'qoc')
+BENCH = built('benchmarks', 'qoc-data-benchmark')
 WORK = os.path.abspath('bench-tmp')
 ORDER = ['kod.py', 'program.bin', 'rekordy.bin', 'wykres.rgba', 'zdjecia.rgb', 'mieszany.bin', 'muzyka.wav', 'film.yuv', 'matplotlib', 'skimage', 'python3.12']
 
@@ -208,7 +215,7 @@ def main():
         sys.exit(__doc__)
     for program in (QOC, BENCH):
         if not os.path.exists(program):
-            sys.exit(f'missing {program}\nBuild first: cmake --preset release && cmake --build --preset release')
+            sys.exit(f'missing {program}\nBuild first (on Linux: linux-clang-benchmarks): cmake --preset x64-benchmarks && cmake --build --preset x64-benchmarks')
     remove(WORK)
     os.makedirs(WORK)
     arguments = [a for a in sys.argv[1:] if a != '--one-file']
