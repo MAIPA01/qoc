@@ -1,0 +1,69 @@
+name: Release
+
+# push a tag vX.Y.Z (the same version as project() in CMakeLists.txt, with a "## X.Y.Z" section in CHANGELOG.md) to
+# publish a GitHub release with packages for Linux, Windows and macOS; a tag with "-" (v2.1.0-rc1) is a pre-release
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check version
+        id: version
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          BASE="${VERSION%%-*}"
+          CMAKE_VERSION=$(sed -nE 's/^\s*VERSION ([0-9]+\.[0-9]+\.[0-9]+)\s*$/\1/p' CMakeLists.txt | head -1)
+          part() { sed -nE "s/^#define QOC_VERSION_$1 +([0-9]+)$/\1/p" "$2"; }
+          for HEADER in src/cpp/include/qoc/config.hpp src/c/include/qoc/detail/version.h; do
+            HEADER_VERSION="$(part MAJOR $HEADER).$(part MINOR $HEADER).$(part PATCH $HEADER)"
+            echo "tag: $VERSION, CMakeLists.txt: $CMAKE_VERSION, $HEADER: $HEADER_VERSION"
+            if [ "$BASE" != "$CMAKE_VERSION" ] || [ "$BASE" != "$HEADER_VERSION" ]; then
+              echo "::error::Tag version differs from CMakeLists.txt or $HEADER"; exit 1
+            fi
+          done
+          grep -qx "## $BASE" CHANGELOG.md || { echo "::error::CHANGELOG.md has no '## $BASE' section"; exit 1; }
+          # README.md and Doxyfile have the same version (tools/update_version.py changes nothing)
+          python3 tools/update_version.py "$BASE" --keep-date
+          git diff --exit-code || { echo "::error::run tools/update_version.py $BASE and commit the changes"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Release notes
+        run: awk -v header="## ${GITHUB_REF_NAME#v}" 'BEGIN { sub(/-.*/, "", header) } $0 == header { found = 1; next } found && /^## / { exit } found' CHANGELOG.md > notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: notes.md
+
+  package:
+    needs: check
+    uses: ./.github/workflows/package.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+      upload: true
+
+  release:
+    needs: [check, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          body_path: artifacts/notes.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
