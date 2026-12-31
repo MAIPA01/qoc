@@ -1,0 +1,5 @@
+---
+# main of an example does not catch exceptions of the standard library (no memory)
+InheritParentConfig: true
+Checks: >-
+  -bugprone-exception-escape
