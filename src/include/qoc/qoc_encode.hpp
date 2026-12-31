@@ -360,7 +360,7 @@ struct FarCopy {
 // of an earlier chunk to the start of the next one means waiting until the former is almost finished. So we mark
 // copies that would mean waiting for more than a quarter of a chunk, and prefer an older place to them.
 inline void findFar(View in, std::span<const size_t> ends, std::span<std::vector<FarCopy>> found, int sparse, auto&& ready) {
-    constexpr size_t near = 1 << 16, shortest = 16;
+    constexpr size_t nearby = 1 << 16, shortest = 16;
     const size_t places = std::bit_ceil(std::clamp<size_t>(in.size() >> (sparse + 1), 1 << 10, 1 << 22));
     constexpr std::uint32_t none = ~std::uint32_t{0};
     // For every hash: the last place, and the last place in an earlier chunk.
@@ -402,7 +402,7 @@ inline void findFar(View in, std::span<const size_t> ends, std::span<std::vector
             if (old != none && old < here) known.earlier = old;
             if (pos < done || old == none) continue;
             if (known.earlier != none && waits(old, pos, here) && !waits(known.earlier, pos, here)) old = known.earlier;
-            if (pos - old <= near) continue;
+            if (pos - old <= nearby) continue;
             const size_t before = commonBytesBefore(&in[old], &in[pos], std::min<size_t>(old, pos - done));
             const size_t after = commonBytes(&in[old], &in[pos], in.size() - pos);
             if (before + after < shortest) continue;
@@ -422,7 +422,7 @@ inline void findFar(View in, std::span<const size_t> ends, std::span<std::vector
 struct Segment {
     View data;
     size_t before = 0;  // how many bytes of the chain lie before it
-    std::span<const FarCopy> far;
+    std::span<const FarCopy> distant;
     size_t past = 0;  // how many of those bytes to search thoroughly as well
     bool continues = false;  // the segment is not the first one of its chunk
 
@@ -431,10 +431,10 @@ struct Segment {
     // How many units from `pos` on does a distant repeat cover? `pos` may only grow. The distance is in units too.
     size_t farCount(size_t pos, size_t unit, size_t& distance) {
         const size_t place = before + pos * unit;
-        while (!far.empty() && far.front().end <= place) far = far.subspan(1);
-        if (far.empty() || far.front().start > place || far.front().distance % unit != 0) return 0;
-        distance = far.front().distance / unit;
-        return std::min(far.front().end - place, data.size() - pos * unit) / unit;
+        while (!distant.empty() && distant.front().end <= place) distant = distant.subspan(1);
+        if (distant.empty() || distant.front().start > place || distant.front().distance % unit != 0) return 0;
+        distance = distant.front().distance / unit;
+        return std::min(distant.front().end - place, data.size() - pos * unit) / unit;
     }
 };
 
@@ -1297,7 +1297,7 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
     }
 
     // Job 0 looks for distant repeats, and the others pack one segment each as soon as the list of its chunk is ready.
-    std::vector<std::vector<FarCopy>> far(pieces.size());
+    std::vector<std::vector<FarCopy>> distant(pieces.size());
     std::vector<size_t> ends;
     for (const Piece& piece : pieces) ends.push_back(piece.start + piece.size - begin);
     Progress listed(pieces.size());
@@ -1306,15 +1306,15 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
         // unless the file would grow clearly without them. Ultra mode takes everything.
         if (s.level < Level::Ultra) {
             size_t waiting = 0;
-            for (const FarCopy& copy : far[i]) if (copy.waits) waiting += std::min(copy.end, ends[i]) - copy.start;
-            if (waiting < pieces[i].size / 20) std::erase_if(far[i], [](const FarCopy& copy) { return copy.waits; });
+            for (const FarCopy& copy : distant[i]) if (copy.waits) waiting += std::min(copy.end, ends[i]) - copy.start;
+            if (waiting < pieces[i].size / 20) std::erase_if(distant[i], [](const FarCopy& copy) { return copy.waits; });
         }
         listed.set(i, 1);
     };
     std::vector<Bytes> chunks(pieces.size());
     const bool search = jobs.size() > 1;  // a segment does not see distant repeats by itself, even in the same chunk
     inParallel(jobs.size() + search, s.threads, [&](size_t job) {
-        if (search && job == 0) return findFar(linked ? View(room) : data[0], ends, far, s.level == Level::High ? 3 : 2, listReady);
+        if (search && job == 0) return findFar(linked ? View(room) : data[0], ends, distant, s.level == Level::High ? 3 : 2, listReady);
         const auto [i, k] = jobs[job - search];
         if (search) listed.waitFor(i, 1);
         const ChunkSettings& c = pieces[i].settings;
@@ -1322,7 +1322,7 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
         // Without the data right before the segment, its start would not know short repeats. Only ultra mode
         // also uses the end of the previous chunk, because then threads that unpack have to wait for each other.
         const size_t before = pieces[i].start - begin + start, known = s.level == Level::Ultra && (before - start) % c.unit == 0 ? before : start;
-        const Segment segment{data[i].subspan(start, end - start), before, far[i], std::min(known, sizes.past) / c.unit * c.unit, k > 0};
+        const Segment segment{data[i].subspan(start, end - start), before, distant[i], std::min(known, sizes.past) / c.unit * c.unit, k > 0};
         written[i][k] = withUnit(c.unit, [&]<size_t Fixed>() { return packSegment<Fixed>(segment, s, c); });
         if (--missing[i] > 0) return;
 

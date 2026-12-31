@@ -23,6 +23,17 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_map>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <qoc/qoc_encode.hpp>
 
@@ -53,9 +64,11 @@ inline Bytes readFile(const fs::path& name) {
     return data;
 }
 
-// Fills `out` with the bytes of a file from `place` on.
-inline void readFrom(const fs::path& name, std::uint64_t place, std::span<Byte> out) {
+// Fills `out` with the bytes from `place` on of a file that should have this size.
+inline void readFrom(const fs::path& name, std::uint64_t size, std::uint64_t place, std::span<Byte> out) {
     std::ifstream file(name, std::ios::binary);
+    file.seekg(0, std::ios::end);
+    if (file && static_cast<std::uint64_t>(file.tellg()) != size) fail("the file changed while it was being packed: " + toText(name));
     file.seekg(static_cast<std::streamoff>(place));
     file.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
     if (!file) fail("cannot read: " + toText(name));
@@ -70,8 +83,7 @@ inline void writeFile(const fs::path& name, View data, bool more = false) {
 }
 
 // The time a file was changed as seconds since 1970, and back.
-inline std::int64_t readTime(const fs::path& name) {
-    const auto time = fs::last_write_time(name);
+inline std::int64_t toSeconds(fs::file_time_type time) {
 #ifdef _MSC_VER
     const auto system = std::chrono::clock_cast<std::chrono::system_clock>(time);
 #else
@@ -79,6 +91,7 @@ inline std::int64_t readTime(const fs::path& name) {
 #endif
     return std::chrono::floor<std::chrono::seconds>(system).time_since_epoch().count();
 }
+inline std::int64_t readTime(const fs::path& name) { return toSeconds(fs::last_write_time(name)); }
 inline void writeTime(const fs::path& name, std::int64_t seconds) {
     const std::chrono::sys_seconds system{std::chrono::seconds(seconds)};
     std::error_code ignored;  // a wrong date is no reason to stop unpacking
@@ -124,6 +137,35 @@ constexpr std::uint64_t fileAlign = 48;
 constexpr std::uint64_t entrySize = 19;  // bytes of an entry in the list, without its path
 constexpr std::uint64_t aligned(std::uint64_t position) { return (position + fileAlign - 1) / fileAlign * fileAlign; }
 
+// Creates a new file with this content and sets its time and the mark of a program.
+inline void createFile(const fs::path& name, View data, std::int64_t time, [[maybe_unused]] bool program) {
+#ifdef _WIN32
+    // Opening and closing a file takes Windows much longer than writing a small one, also because an antivirus looks
+    // at it each time. So we do everything while the file is open.
+    const HANDLE file = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) fail("cannot write: " + toText(name));
+    bool ok = true;
+    while (ok && !data.empty()) {
+        DWORD written = 0;
+        ok = WriteFile(file, data.data(), static_cast<DWORD>(std::min<size_t>(data.size(), 1u << 30)), &written, nullptr) != 0 && written > 0;
+        data = data.subspan(written);
+    }
+    // Windows counts time from the year 1601 in units of 100 ns. A time it cannot store is no reason to stop.
+    constexpr std::int64_t from1601 = 11644473600, inSecond = 10'000'000;
+    if (time > -from1601 && time < 900'000'000'000) {
+        const auto ticks = static_cast<std::uint64_t>((time + from1601) * inSecond);
+        const FILETIME stamp{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+        SetFileTime(file, nullptr, nullptr, &stamp);
+    }
+    ok = CloseHandle(file) != 0 && ok;
+    if (!ok) fail("cannot write: " + toText(name));
+#else
+    writeFile(name, data);
+    if (program) makeProgram(name);
+    writeTime(name, time);
+#endif
+}
+
 // Calls job(i) on many threads. An exception must not leave a thread, so we carry it over here.
 void inParallelOrFail(size_t count, unsigned threads, auto&& job) {
     std::mutex lock;
@@ -160,8 +202,7 @@ struct FolderData {
             if (entry.size == 0) return;
             const fs::path& name = names[static_cast<size_t>(&entry - entries.data())];
             const std::uint64_t from = std::max(place, entry.start), to = std::min(end, entry.start + entry.size);
-            if (fs::file_size(name) != entry.size) fail("the file changed while it was being packed: " + entry.path);
-            readFrom(name, from - entry.start, out.subspan(from - place, to - from));
+            readFrom(name, entry.size, from - entry.start, out.subspan(from - place, to - from));
         });
     }
 
@@ -186,9 +227,9 @@ FolderData scanFolder(const fs::path& folder, auto&& leaveOut) {
         const std::string path = top + toText(item.path().lexically_relative(root));
         if (path.size() > 65000) fail("path too long: " + path);
         if (item.is_symlink()) ++data.skipped;
-        else if (item.is_directory()) entries.push_back({path + "/", 0, readTime(item.path()), false});
+        else if (item.is_directory()) entries.push_back({path + "/", 0, toSeconds(item.last_write_time()), false});
         else if (!item.is_regular_file()) ++data.skipped;
-        else if (!leaveOut(item.path())) entries.push_back({path, item.file_size(), readTime(item.path()), isProgram(item.path())});
+        else if (!leaveOut(item.path())) entries.push_back({path, item.file_size(), toSeconds(item.last_write_time()), isProgram(item.path())});
     }
     // First the folders, then files by extension: similar files lie side by side and pack better.
     std::ranges::sort(entries, {}, [](const Entry& entry) {
@@ -313,10 +354,15 @@ size_t extract(const auto& archive, const fs::path& target, const std::vector<st
         std::erase_if(entries, [&, i = size_t{0}](const Entry&) mutable { return !chosen[i++]; });
     }
 
-    // First we check everything, and only then write anything.
+    // First we check everything, and only then write anything. In a folder that does not exist there is nothing to check.
+    std::unordered_map<std::string_view, bool> known;
     for (const Entry& entry : entries) {
         if (!isSafe(entry.path)) fail("unsafe path in the archive: " + entry.path);
-        if (!entry.isFolder() && fs::exists(fs::symlink_status(target / toPath(entry.path)))) fail("the file already exists and will not be overwritten: " + toText(target / toPath(entry.path)));
+        if (entry.isFolder()) continue;
+        const std::string_view folder = std::string_view(entry.path).substr(0, entry.path.rfind('/') + 1);
+        const auto [found, isNew] = known.try_emplace(folder, false);
+        if (isNew) found->second = fs::exists(target / toPath(folder));
+        if (found->second && fs::exists(fs::symlink_status(target / toPath(entry.path)))) fail("the file already exists and will not be overwritten: " + toText(target / toPath(entry.path)));
     }
 
     // First all folders and empty files. Then we unpack the rest window by window.
@@ -325,14 +371,9 @@ size_t extract(const auto& archive, const fs::path& target, const std::vector<st
         const fs::path path = target / toPath(entry.path);
         folders.insert(entry.isFolder() ? path : path.parent_path());
     }
-    auto finish = [&](const Entry& entry) {
-        const fs::path path = target / toPath(entry.path);
-        if (entry.program) makeProgram(path);
-        writeTime(path, entry.time);
-    };
     auto createAll = [&] {
         for (const fs::path& folder : folders) fs::create_directories(folder);
-        for (const Entry& entry : entries) if (!entry.isFolder() && entry.size == 0) writeFile(target / toPath(entry.path), {}), finish(entry);
+        for (const Entry& entry : entries) if (!entry.isFolder() && entry.size == 0) createFile(target / toPath(entry.path), {}, entry.time, entry.program);
     };
     const size_t files = static_cast<size_t>(std::ranges::count_if(entries, [](const Entry& entry) { return !entry.isFolder(); }));
     std::vector<Entry> full;
@@ -351,8 +392,13 @@ size_t extract(const auto& archive, const fs::path& target, const std::vector<st
             inParallelOrFail(static_cast<size_t>(last - first), threads, [&](size_t i) {
                 const Entry& entry = first[static_cast<std::ptrdiff_t>(i)];
                 const std::uint64_t from = std::max(window.begin, entry.start), to = std::min(window.end, entry.start + entry.size);
-                writeFile(target / toPath(entry.path), View(data).subspan(from - window.begin, to - from), from > entry.start);
-                if (to == entry.start + entry.size) finish(entry);
+                const fs::path path = target / toPath(entry.path);
+                const View part = View(data).subspan(from - window.begin, to - from);
+                if (part.size() == entry.size) return createFile(path, part, entry.time, entry.program);
+                writeFile(path, part, from > entry.start);  // a part of a large file
+                if (to < entry.start + entry.size) return;
+                if (entry.program) makeProgram(path);
+                writeTime(path, entry.time);
             });
         } catch (...) {  // a file without its end is worse than none
             std::error_code ignored;

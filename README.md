@@ -133,13 +133,13 @@ Except in `fast`, chunks are linked: a chunk may copy from the chunks before it 
 | `fast` | one hash table that remembers the last place with the same first bytes; takes growing steps when nothing matches |
 | `high` | tables for the first 3, 4 and 8 bytes, plus links to up to 16 older places; also takes growing steps, but later than `fast` |
 | `max` | the same kind of tables, but larger; what makes it better is mostly how it chooses the blocks (step 4) |
-| `ultra` | a binary tree sorted by content, up to 24 steps deep; it also covers the last 2 MB before the segment |
+| `ultra` | a binary tree sorted by content, up to 24 steps deep |
 
-Several threads work on one chunk: each takes a segment of 1 MB (2 MB in `ultra`). Before that it reads the 512 KB before the segment (2 MB in `ultra`), so that short repeats at its start are not lost. `fast` does not divide chunks. The result does not depend on the number of threads.
+Several threads work on one chunk: each takes a segment of 1 MB. Before that it reads the 512 KB before the segment, so that short repeats at its start are not lost. In `ultra` a segment has 1 to 2 MB, more when there is more data, and it reads the same amount before it, but remembers only every second place there. `fast` does not divide chunks. The result does not depend on the number of threads.
 
 These searches do not look further. Long repeats from far away are found by a separate, very fast pass over all linked chunks. It remembers about every fourth place (every eighth in `high`), chosen by content instead of position, so two copies of the same data always share remembered places. In a folder, files are sorted by extension, which puts similar data close together.
 
-Walking down the tree compares the current data with places that are more and more similar, so long matches are found in a few steps. Most of that time is spent waiting for memory. The encoder therefore runs 32 searches at once and advances them in turn. Two searches in the same tree never overlap.
+Walking down the tree compares the current data with places that are more and more similar, so long matches are found in a few steps. Most of that time is spent waiting for memory. The encoder therefore runs 32 searches at once and advances them in turn. Two searches in the same tree must not overlap, so the later one waits, while the others go on.
 
 ### 4. Choose the blocks
 
@@ -147,7 +147,7 @@ Walking down the tree compares the current data with places that are more and mo
 
 `max` and `ultra` look for the cheapest sequence of blocks, like the shortest route on a map. Positions are cities, blocks are roads, and the length of a road is its cost in bits:
 
-1. Pack the segment in `fast` mode and count the bytes in each stream. A frequent byte is cheap, a rare one is expensive. Then practice on the first 128 KB to learn costs that suit the better blocks.
+1. Pack the segment in `fast` mode and count the bytes in each stream. A frequent byte is cheap, a rare one is expensive. Then practice on the first quarter, at most 256 KB, to learn costs that suit the better blocks.
 2. Go through the data in windows of 16384 units. At each position try DATA, DIFF, COPY with one of the two remembered distances and every COPY the search finds, also shortened ones. Keep only the cheapest way to reach each position.
 3. Read the best route backwards and write its blocks.
 4. Count the bytes just written and update the costs, so they follow the data. Older counts slowly fade.
@@ -180,9 +180,9 @@ Nine test inputs together: code, a program, records, photos, music, raw video an
 | **qoc fast** | 32.4% | 50 MB/s | 308 MB/s |
 | **qoc high** | 26.4% | 20 MB/s | 357 MB/s |
 | **qoc max** | 24.9% | 7.9 MB/s | 329 MB/s |
-| **qoc ultra** | 24.2% | 3.1 MB/s | 326 MB/s |
+| **qoc ultra** | 24.3% | 3.8 MB/s | 326 MB/s |
 
-The advantage comes from raw pixels, sound, video and records. For code `zstd -19` makes smaller files (17.0% against 20.2% for `qoc high` and 17.5% for `qoc ultra`) and unpacks faster. On the three folders `zstd -19 --long=27` and `qoc ultra` are close: 27.3%, 31.9% and 15.9% against 27.6%, 32.2% and 16.6%. A format made for one kind of data also wins: FLAC packs the test music to 33%, `qoc high` to 45%.
+The advantage comes from raw pixels, sound, video and records. For code `zstd -19` makes smaller files (17.0% against 20.2% for `qoc high` and 17.7% for `qoc ultra`) and unpacks faster. On the three folders `zstd -19 --long=27` and `qoc ultra` are close: 27.3%, 31.9% and 15.9% against 27.8%, 32.2% and 16.6%. A format made for one kind of data also wins: FLAC packs the test music to 33%, `qoc high` to 45%.
 
 ### One file from a folder
 
@@ -195,7 +195,7 @@ Measured on a folder like the ones in games: 1918 files, 183 MB, from the [Godot
 | `high` | 33.4% | 217 ms | 404 ms |
 | `fast` | 42.6% | 14 ms | 36 ms |
 | `high --single` | 42.7% | 0.011 ms | 1.3 ms |
-| `ultra --single` | 40.9% | 0.012 ms | 2.1 ms |
+| `ultra --single` | 41.2% | 0.012 ms | 2.1 ms |
 | every file with `zstd -19` | 43.0% | 0.007 ms | 8 ms |
 | every file with zip | 48.5% | 0.016 ms | 11 ms |
 
@@ -204,10 +204,10 @@ By kind of file, each one packed on its own:
 | kind | `high` | `ultra` | `zstd -19` | zip |
 |---|---|---|---|---|
 | WAV sound | 46.4% | 44.7% | 63.7% | 72.7% |
-| BC1 and BC3 textures | 35.4% | 33.8% | 36.5% | 40.2% |
-| GLB models | 26.2% | 22.7% | 23.5% | 32.4% |
+| BC1 and BC3 textures | 35.4% | 34.1% | 36.5% | 40.2% |
+| GLB models | 26.2% | 22.8% | 23.5% | 32.4% |
 | scenes (text) | 18.9% | 18.0% | 16.9% | 18.6% |
-| Ogg sound | 93.3% | 92.4% | 92.3% | 99.6% |
+| Ogg sound | 93.3% | 92.6% | 92.3% | 99.6% |
 
 In your own program:
 

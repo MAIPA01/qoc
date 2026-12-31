@@ -40,6 +40,25 @@ std::string oneFile(const std::string& name, const qoc::Bytes& data, const qoc::
                        opening * 1e3, times[times.size() / 2] * 1e3, times.back() * 1e3);
 }
 
+// How fast a folder comes from memory to the disk on a growing number of threads. Returns a row of the table.
+std::string writing(const std::string& name, const qoc::Bytes& packed, double megabytes, std::span<const unsigned> threads) {
+    const qoc::File file = qoc::orFail(qoc::open(packed));
+    const std::filesystem::path target = "qoc-bench-out";
+    std::string row = std::format("| {} | {} |", name, qoc::readList(file).size());
+    for (const unsigned t : threads) {
+        double best = 1e9;
+        for (int i = 0; i < 4; ++i) {
+            std::error_code ignored;
+            std::filesystem::remove_all(target, ignored);
+            best = std::min(best, measure(1, [&] { qoc::extract(file, target, {}, t); }));
+        }
+        row += std::format(" {:.0f} |", megabytes / best);
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(target, ignored);
+    return row + "\n";
+}
+
 int main(int argc, char** argv) try {
     const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
     std::vector<unsigned> threads;
@@ -52,7 +71,7 @@ int main(int argc, char** argv) try {
     for (size_t i = 0; i < threads.size(); ++i) std::print("---|");
     std::println("");
 
-    std::string single;  // the second table, only for folders
+    std::string single, written;  // the other tables, only for folders
     for (int i = 1; i < argc; ++i) {
         const std::filesystem::path path = argv[i];
         qoc::Settings s;
@@ -81,6 +100,7 @@ int main(int argc, char** argv) try {
             std::println("");
             std::fflush(stdout);
             if (s.archive) {
+                if (level == qoc::Level::Fast) written += writing(qoc::toText(path.filename()), packed, megabytes, threads);
                 const std::string row = qoc::toText(path.filename()) + " | " + name;
                 single += oneFile(row, data, packed);
                 qoc::Settings one = s;
@@ -91,6 +111,11 @@ int main(int argc, char** argv) try {
         }
     }
     if (!single.empty()) {
+        std::print("\nUnpacking a folder packed with `fast` from memory to the disk, MB/s for a growing number of threads:\n\n| data | files and folders |");
+        for (const unsigned t : threads) std::print(" {} |", t);
+        std::print("\n|---|---|");
+        for (size_t i = 0; i < threads.size(); ++i) std::print("---|");
+        std::println("\n{}", written);
         std::println("\nOne file from a packed folder, in memory, on one thread. Time to read the list of files, then to unpack a typical file and the slowest one of 100:\n");
         std::println("| data | mode | size | open | typical file | slowest file |\n|---|---|---|---|---|---|\n{}", single);
     }

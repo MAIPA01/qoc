@@ -289,10 +289,10 @@ bool decodeBlocks(const Streams& streams, std::span<Byte> out, const ChunkSettin
 
     // Where we are in the streams. They end together with the chunk, which we check after every group of blocks:
     // within a group we can at most run into the zeros that follow a stream.
-    const Byte *tags = streams.at(Tags), *tagsAfterData = streams.at(TagsAfterData), *extra = streams.at(Extra), *near = streams.at(Distance1);
-    const Byte *const endTags = tags + streams.size(Tags), *const endAfterData = tagsAfterData + streams.size(TagsAfterData), *const endExtra = extra + streams.size(Extra), *const endNear = near + streams.size(Distance1);
-    const std::uint16_t *middle = streams.distance2.data(), *const endMiddle = middle + streams.size(Distance2);
-    const std::uint32_t *far = streams.distance4.data(), *const endFar = far + streams.size(Distance4);
+    const Byte *tags = streams.at(Tags), *tagsAfterData = streams.at(TagsAfterData), *extra = streams.at(Extra), *distance1 = streams.at(Distance1);
+    const Byte *const endTags = tags + streams.size(Tags), *const endAfterData = tagsAfterData + streams.size(TagsAfterData), *const endExtra = extra + streams.size(Extra), *const endDistance1 = distance1 + streams.size(Distance1);
+    const std::uint16_t *distance2 = streams.distance2.data(), *const endDistance2 = distance2 + streams.size(Distance2);
+    const std::uint32_t *distance4 = streams.distance4.data(), *const endDistance4 = distance4 + streams.size(Distance4);
     View differences(streams.at(Differences), streams.size(Differences));
     std::array<const Byte*, freshKinds> fresh, endFresh;
     for (size_t k = 0; k < freshKinds; ++k) fresh[k] = streams.at(Fresh + k), endFresh[k] = fresh[k] + streams.size(Fresh + k);
@@ -337,10 +337,10 @@ bool decodeBlocks(const Streams& streams, std::span<Byte> out, const ChunkSettin
             extra += longer;
 
             // Chosen from a table and not with `?:`, because some compilers would turn that into an `if`.
-            distance = std::array<size_t, 6>{secondDistance, 0, lastDistance, size_t{*near} + 1, size_t{*middle} + 1, size_t{*far} + 1}[kind - 2];
-            near += kind == 5;
-            middle += kind == 6;
-            far += kind == 7;
+            distance = std::array<size_t, 6>{secondDistance, 0, lastDistance, size_t{*distance1} + 1, size_t{*distance2} + 1, size_t{*distance4} + 1}[kind - 2];
+            distance1 += kind == 5;
+            distance2 += kind == 6;
+            distance4 += kind == 7;
             secondDistance = std::array{lastDistance, secondDistance}[kind == 4];
             lastDistance = distance;
         }
@@ -401,7 +401,7 @@ bool decodeBlocks(const Streams& streams, std::span<Byte> out, const ChunkSettin
     while (planned < end) {
         size_t count = 0;
         while (count < group && planned < end) if (!readStep(steps[count++])) return false;
-        if (tags > endTags || tagsAfterData > endAfterData || extra > endExtra || near > endNear || middle > endMiddle || far > endFar) return false;
+        if (tags > endTags || tagsAfterData > endAfterData || extra > endExtra || distance1 > endDistance1 || distance2 > endDistance2 || distance4 > endDistance4) return false;
         for (const Step& step : std::span(steps).first(count)) {
             if ((!c.splitFresh || step.data > 0) && !takeFresh(step.data)) return false;
             if (step.diff) {
@@ -414,7 +414,7 @@ bool decodeBlocks(const Streams& streams, std::span<Byte> out, const ChunkSettin
     }
 
     // Everything has to be used up.
-    return takeFresh(out.size() - end) && tags == endTags && tagsAfterData == endAfterData && extra == endExtra && near == endNear && middle == endMiddle && far == endFar
+    return takeFresh(out.size() - end) && tags == endTags && tagsAfterData == endAfterData && extra == endExtra && distance1 == endDistance1 && distance2 == endDistance2 && distance4 == endDistance4
         && differences.empty() && fresh == endFresh;
 }
 

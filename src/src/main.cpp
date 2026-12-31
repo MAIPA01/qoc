@@ -235,7 +235,9 @@ void compress(Options o) {
     if (fs::is_directory(input)) {
         // The result may lie in the folder being packed, but must not pack itself.
         const fs::path self = fs::weakly_canonical(output);
-        folder = qoc::scanFolder(input, [&](const fs::path& name) { return qoc::mainName(fs::weakly_canonical(name)) == self; });
+        folder = qoc::scanFolder(input, [&](const fs::path& name) {  // the names first, because the exact place takes the system long to find
+            return qoc::mainName(name).filename() == self.filename() && qoc::mainName(fs::weakly_canonical(name)) == self;
+        });
         if (folder.skipped > 0) std::println("skipped links and special files: {}", folder.skipped);
         size = folder.size;
         o.settings.archive = true;
