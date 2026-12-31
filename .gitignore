@@ -1,3 +1,21 @@
+# Build results
 /build/
+/cmake-build-*/
 /CMakeUserPresets.json
-/.idea
+
+# Editors
+/.idea/
+/.vs/
+/.vscode/
+
+# Test data and results of tests/bench.py
+/testdata/
+/testdata.qoc
+/bench-tmp/
+/bench-results.md
+/bench-one-file.md
+/qoc-bench-out/
+__pycache__/
+
+# Patches waiting for `git am`
+/*.patch
