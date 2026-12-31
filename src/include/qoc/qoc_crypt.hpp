@@ -133,7 +133,7 @@ inline Bytes makeCryptHeader(KeyCost cost) {
 // Encrypts everything written to it and passes it on.
 class EncryptedSink : public Sink {
 public:
-    EncryptedSink(DiskSink& to, const Secret& password, unsigned threads = 0, KeyCost cost = {}) : EncryptedSink(to, password, threads, makeCryptHeader(cost)) {}
+    EncryptedSink(Sink& to, const Secret& password, unsigned threads = 0, KeyCost cost = {}) : EncryptedSink(to, password, threads, makeCryptHeader(cost)) {}
 
     void write(View data) override {
         append(waiting_, data);
@@ -147,10 +147,11 @@ public:
         put(size, written_, 8);
         to_.change(4, size);
     }
+    void change(std::uint64_t, View) override { fail("encrypted data cannot be changed"); }
     std::uint64_t written() const override { return to_.written(); }
 
 private:
-    EncryptedSink(DiskSink& to, const Secret& password, unsigned threads, const Bytes& header) : to_(to), cipher_(header, password), threads_(threads) { to.write(header); }
+    EncryptedSink(Sink& to, const Secret& password, unsigned threads, const Bytes& header) : to_(to), cipher_(header, password), threads_(threads) { to.write(header); }
 
     void lock(size_t count, bool last) {
         const size_t size = std::min(waiting_.size(), count * cryptPart);
@@ -165,7 +166,7 @@ private:
         waiting_.erase(waiting_.begin(), waiting_.begin() + static_cast<std::ptrdiff_t>(size));
     }
 
-    DiskSink& to_;
+    Sink& to_;
     Cipher cipher_;
     unsigned threads_;
     Bytes waiting_;

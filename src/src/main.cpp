@@ -1,18 +1,13 @@
 // The qoc program. All file names inside are UTF-8 text, also on Windows.
 
-#include <qoc/qoc_disk.hpp>
-#ifdef QOC_ENCRYPTION
-#include <qoc/qoc_crypt.hpp>
-#ifndef _WIN32
+#include <qoc/qoc_files.hpp>
+#if defined(QOC_ENCRYPTION) && !defined(_WIN32)
 #include <termios.h>
-#endif
 #endif
 
 #include <charconv>
 #include <cstdio>
 #include <iostream>
-#include <memory>
-#include <optional>
 #include <print>
 
 using qoc::fail, qoc::toPath, qoc::toText;
@@ -70,10 +65,7 @@ std::size_t parseNumber(std::string text, std::size_t min, std::size_t max) {
 struct Options {
     enum class Command { Help, Compress, Decompress, List } command = Command::Help;
     std::string input, output;
-    qoc::Settings settings;
-    bool chunkGiven = false;
-    bool single = false;              // every file of a folder on its own
-    std::size_t partSize = 0;         // 0 = no packages
+    qoc::PackOptions pack;
     bool encrypt = false;
     std::vector<std::string> wanted;  // files given with -f, empty = all
 };
@@ -88,7 +80,7 @@ qoc::Level parseLevel(const std::string& text) {
 
 Options parseOptions(const std::vector<std::string>& args) {
     Options o;
-    qoc::Settings& s = o.settings;
+    qoc::Settings& s = o.pack.settings;
     std::vector<std::string> names;
     bool packing = false;  // was an option given that only makes sense for packing?
     bool wantsHelp = false;
@@ -125,10 +117,10 @@ Options parseOptions(const std::vector<std::string>& args) {
         packing = packing || !general;
         if (general) {}
         else if (is("-m", "--mode")) s.level = parseLevel(value());
-        else if (is("-s", "--single")) o.single = true;
-        else if (is("-c", "--chunk")) s.chunk = parseNumber(value(), qoc::minChunk, qoc::maxChunk), o.chunkGiven = true;
-        else if (is("-b", "--block")) s.block = parseNumber(value(), 1 << 20, qoc::maxBlock);
-        else if (is("-p", "--package")) o.partSize = parseNumber(value(), 1024, std::size_t{1} << 50);
+        else if (is("-s", "--single")) o.pack.single = true;
+        else if (is("-c", "--chunk")) s.chunk = parseNumber(value(), qoc::minChunk, qoc::maxChunk);
+        else if (is("-b", "--block")) s.block = parseNumber(value(), qoc::minBlock, qoc::maxBlock);
+        else if (is("-p", "--package")) o.pack.partSize = parseNumber(value(), qoc::minPart, std::size_t{1} << 50);
         else if (is("-P", "--password")) o.encrypt = true;
         else if (is("-u", "--unit")) s.unit = parseNumber(value(), 1, qoc::maxUnit);
         else if (is("-U", "--force-unit")) s.unit = parseNumber(value(), 1, qoc::maxUnit), s.forceUnit = true;
@@ -208,15 +200,9 @@ std::string readPassword(const char* question) {
 }
 #endif
 
-// The file being read must not be the one being written.
-void mustDiffer(const fs::path& input, const fs::path& output) {
-    std::error_code ignored;
-    if (fs::equivalent(input, output, ignored)) fail("the result would overwrite its own source: " + toText(output));
-}
-
-#ifdef QOC_ENCRYPTION
 // Asks for a password for a new archive.
 std::string newPassword() {
+#ifdef QOC_ENCRYPTION
     const qoc::Secret password(readPassword("Password: "));
     if (password.text.empty()) fail("the password must not be empty");
     if (isTerminal()) {
@@ -224,127 +210,56 @@ std::string newPassword() {
         if (qoc::Secret(readPassword("Repeat the password: ")).text != password.text) fail("the passwords differ");
     }
     return password.text;
-}
+#else
+    fail("this program was built without encryption (QOC_ENCRYPTION)");
 #endif
+}
 
 void compress(Options o) {
-    const fs::path input = toPath(o.input), output = toPath(o.output);
-    qoc::FolderData folder;
-    std::optional<qoc::DiskSource> file;
-    std::uint64_t size = 0;
-    if (fs::is_directory(input)) {
-        // The result may lie in the folder being packed, but must not pack itself.
-        const fs::path self = fs::weakly_canonical(output);
-        folder = qoc::scanFolder(input, [&](const fs::path& name) {  // the names first, because the exact place takes the system long to find
-            return qoc::mainName(name).filename() == self.filename() && qoc::mainName(fs::weakly_canonical(name)) == self;
-        });
-        if (folder.skipped > 0) std::println("skipped links and special files: {}", folder.skipped);
-        size = folder.size;
-        o.settings.archive = true;
-        if (o.single) o.settings.files = folder.starts();
-        if (!o.chunkGiven && !o.single && o.settings.level == qoc::Level::Fast) o.settings.chunk = 8u << 20;  // similar files in a folder lie far apart
-    } else {
-        if (o.single) fail("--single only makes sense for a folder");
-        mustDiffer(input, output);
-        file.emplace(input);
-        size = fs::file_size(input);
-    }
-
-    std::unique_ptr<qoc::Sink> locked;
 #ifdef QOC_ENCRYPTION
-    std::optional<qoc::Secret> password;
-    if (o.encrypt) password.emplace(newPassword());
+    const qoc::Secret password(o.encrypt ? newPassword() : "");
+    o.pack.password = password.text;
 #else
-    if (o.encrypt) fail("this program was built without encryption (QOC_ENCRYPTION)");
+    if (o.encrypt) newPassword();
 #endif
-    qoc::DiskSink disk(output, o.partSize);
-#ifdef QOC_ENCRYPTION
-    if (password) locked = std::make_unique<qoc::EncryptedSink>(disk, *password, o.settings.threads);
-#endif
-    qoc::Sink& sink = locked ? *locked : disk;
-    qoc::Bytes data;  // the current block
-    qoc::encode(size, [&](std::uint64_t place, std::size_t length) -> qoc::View {
-        data.resize(length);
-        if (file) file->read(place, data);
-        else folder.read(place, data, o.settings.threads);
-        return data;
-    }, o.settings, [&](qoc::View part) { sink.write(part); });
-    sink.finish();
-
-    std::print("{} -> {} bytes ({:.2f}%)", size, sink.written(), 100.0 * static_cast<double>(sink.written()) / static_cast<double>(std::max<std::uint64_t>(size, 1)));
-    if (o.partSize > 0) std::print(", packages: {}", disk.parts());
+    const qoc::PackResult result = qoc::pack(toPath(o.input), toPath(o.output), o.pack);
+    if (result.skipped > 0) std::println("skipped links and special files: {}", result.skipped);
+    std::print("{} -> {} bytes ({:.2f}%)", result.size, result.packedSize, 100.0 * static_cast<double>(result.packedSize) / static_cast<double>(std::max<std::uint64_t>(result.size, 1)));
+    if (o.pack.partSize > 0) std::print(", packages: {}", result.packages);
     std::println("");
 }
 
-// An archive opened for reading. If it is encrypted, asks for the password.
-class Archive {
-public:
-    explicit Archive(const fs::path& given, [[maybe_unused]] unsigned threads) {
-        fs::path name = given;
-        disk_ = std::make_unique<qoc::DiskSource>(name);
-        const auto start = [&] { return disk_->read(0, static_cast<std::size_t>(std::min<std::uint64_t>(fs::file_size(name), qoc::encryptedHeaderSize))); };
-        qoc::Bytes header = start();
-        // Somebody may point at one of the later packages.
-        if (const fs::path first = qoc::mainName(name); first != name && !qoc::openHeader(header) && !qoc::isEncrypted(header)) {
-            if (!fs::exists(first)) fail("this is one of the packages, but the main file is missing: " + toText(first));
-            name = first;
-            disk_ = std::make_unique<qoc::DiskSource>(name);
-            header = start();
-        }
-        source_ = disk_.get();
-        if (qoc::isEncrypted(header)) {
+// Opens an archive, and if it is encrypted, asks for the password. Calls use(archive).
+void withArchive(const Options& o, auto&& use) {
+    const fs::path name = toPath(o.input);
 #ifdef QOC_ENCRYPTION
-            unlocked_ = std::make_unique<qoc::DecryptedSource>(*disk_, qoc::Secret(readPassword("Password: ")), threads);
-            source_ = unlocked_.get();
+    const qoc::Secret password(qoc::Archive::isLocked(name) ? readPassword("Password: ") : "");
+    use(qoc::Archive(name, password.text, o.pack.settings.threads));
 #else
-            fail("the file is encrypted, but this program was built without encryption (QOC_ENCRYPTION)");
+    use(qoc::Archive(name));
 #endif
-        }
-        packed.emplace(*source_);
-    }
-    std::optional<qoc::DiskFile> packed;
-
-private:
-    std::unique_ptr<qoc::Source> disk_, unlocked_;
-    qoc::Source* source_ = nullptr;
-};
+}
 
 void decompress(const Options& o) {
-    const fs::path input = toPath(o.input), output = toPath(o.output);
-    const Archive archive(input, o.settings.threads);
-    const qoc::File& file = archive.packed->file();
-    if (file.archive) {
-        std::println("files extracted: {}", qoc::extract(*archive.packed, output, o.wanted, o.settings.threads));
-        return;
-    }
-    if (!o.wanted.empty()) fail("this archive holds one file and not a folder, so --file makes no sense here");
-    mustDiffer(input, output);
-    std::optional<qoc::DiskSink> sink;  // created only when the first window has been unpacked without errors
-    const qoc::Window all[] = {{0, file.size}};
-    for (const qoc::Window& window : qoc::chooseWindows(file, all)) {
-        const qoc::Bytes data = archive.packed->unpack(window.begin, window.end - window.begin, o.settings.threads);
-        if (!sink) sink.emplace(output);
-        sink->write(data);
-    }
-    if (!sink) sink.emplace(output);
-    sink->finish();
+    withArchive(o, [&](const qoc::Archive& archive) {
+        const std::size_t files = archive.extract(toPath(o.output), o.wanted, o.pack.settings.threads);
+        if (archive.isFolder()) std::println("files extracted: {}", files);
+    });
 }
 
 void list(const Options& o) {
-    const Archive archive(toPath(o.input), o.settings.threads);
-    if (!archive.packed->file().archive) {
-        std::println("one file, {} bytes after unpacking", archive.packed->file().size);
-        return;
-    }
-    std::size_t files = 0;
-    std::uint64_t bytes = 0;
-    for (const qoc::Entry& entry : qoc::readList(*archive.packed)) {
-        if (entry.isFolder()) continue;
-        std::println("{:>14}  {:%Y-%m-%d %H:%M}  {}", entry.size, std::chrono::sys_seconds(std::chrono::seconds(entry.time)), entry.path);
-        ++files;
-        bytes += entry.size;
-    }
-    std::println("{:>14}  files: {}, {} bytes in the archive, dates in UTC", bytes, files, archive.packed->packedSize());
+    withArchive(o, [&](const qoc::Archive& archive) {
+        if (!archive.isFolder()) return std::println("one file, {} bytes after unpacking", archive.size());
+        std::size_t files = 0;
+        std::uint64_t bytes = 0;
+        for (const qoc::Entry& entry : archive.entries()) {
+            if (entry.isFolder()) continue;
+            std::println("{:>14}  {:%Y-%m-%d %H:%M}  {}", entry.size, std::chrono::sys_seconds(std::chrono::seconds(entry.time)), entry.path);
+            ++files;
+            bytes += entry.size;
+        }
+        std::println("{:>14}  files: {}, {} bytes in the archive, dates in UTC", bytes, files, archive.packedSize());
+    });
 }
 
 int run(const std::vector<std::string>& args) {

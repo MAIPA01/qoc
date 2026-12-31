@@ -10,12 +10,14 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION
 endif()
 
 # Without this CMake would build a slow version without optimizations.
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
 option(QOC_ENCRYPTION "Encryption with a password (downloads the Monocypher library)" ON)
 
-enable_testing()
 add_subdirectory(src)
-add_subdirectory(tests)
+if(PROJECT_IS_TOP_LEVEL) # a project that only uses the library does not need our tests
+    enable_testing()
+    add_subdirectory(tests)
+endif()

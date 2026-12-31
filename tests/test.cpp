@@ -1,8 +1,5 @@
 // Tests: random data there and back, files damaged on purpose, and folders.
-#include <qoc/qoc_disk.hpp>
-#ifdef QOC_ENCRYPTION
-#include <qoc/qoc_crypt.hpp>
-#endif
+#include <qoc/qoc_files.hpp>
 #include <array>
 #include <cstdlib>
 #include <functional>
@@ -152,6 +149,67 @@ void testDisk() {
     expect(!fs::exists(base / "half.qoc") && !fs::exists(base / "half.003.qoc"), "unfinished file left behind");
     fs::remove_all(base);
     std::println("disk OK");
+}
+
+// The functions that the program and the functions for C are made of.
+void testFiles() {
+    const fs::path base = fs::temp_directory_path() / "qoc_test_files", in = base / qoc::toPath("żółw");
+    fs::remove_all(base);
+    fs::create_directories(in / "a");
+    qoc::Bytes text(200000);
+    for (size_t i = 0; i < text.size(); ++i) text[i] = static_cast<qoc::Byte>(i * i / 900);
+    qoc::writeFile(in / "a" / "one.bin", text);
+    qoc::writeFile(in / "two.bin", qoc::View(text).first(777));
+
+#ifdef QOC_ENCRYPTION
+    const std::string_view passwords[] = {"", "a password"};
+#else
+    const std::string_view passwords[] = {""};
+#endif
+    for (const std::string_view password : passwords)
+        for (const bool single : {false, true})
+            for (const std::uint64_t partSize : {0, 5000}) {
+                qoc::PackOptions options;
+                options.single = single;
+                options.partSize = partSize;
+                options.password = password;
+                // The result lies in the packed folder and has to leave itself out.
+                const fs::path name = in / "result.qoc", target = base / std::format("out{}{}{}", password.size(), single, partSize);
+                const qoc::PackResult result = qoc::pack(in, name, options);
+                expect((result.packages > 1) == (partSize > 0) && fs::file_size(name) <= result.packedSize, "result of packing");
+                expect(qoc::Archive::isLocked(name) == !password.empty(), "is a password needed");
+                expect(password.empty() || refuses([&] { qoc::Archive{name}; }), "opening without a password");
+                {  // Windows does not remove a file that is still open
+                    const qoc::Archive archive(partSize > 0 ? qoc::partName(name, 1) : name, password);
+                    expect(archive.isFolder() && archive.entries().size() == 4 && archive.find("żółw/a/") && !archive.find("a"), "list of files");
+                    const qoc::Entry* one = archive.find("żółw/a/one.bin");
+                    expect(one && archive.read(*one) == text, "one file");
+                    qoc::Bytes part(1000);
+                    archive.read(*one, 5000, part, 1);
+                    expect(std::ranges::equal(part, qoc::View(text).subspan(5000, 1000)) && refuses([&] { archive.read(*one, text.size() - 999, part); }), "a part of a file");
+                    expect(archive.extract(target, {"żółw/two.bin", "żółw/a"}) == 2 && qoc::readFile(target / qoc::toPath("żółw") / "a" / "one.bin") == text, "extracting");
+                }
+                for (size_t i = 0; i < result.packages; ++i) fs::remove(qoc::partName(name, i));
+            }
+
+    // One file, on the disk and in memory.
+    const fs::path name = in / "two.bin", packed = base / "file.qoc";
+    qoc::pack(name, packed);
+    expect(refuses([&] { qoc::pack(name, name); }) && refuses([&] { qoc::Archive(packed).extract(packed); }), "overwriting the source");
+    expect(qoc::Archive(packed).extract(base / "file") == 1 && qoc::readFile(base / "file") == qoc::readFile(name), "one packed file");
+    for (const std::string_view password : passwords) {
+        qoc::PackOptions options;
+        options.password = password;
+        options.settings.level = qoc::Level::High;
+        const qoc::Bytes memory = qoc::pack(text, options);
+        const qoc::Archive archive(memory, password);
+        expect(!archive.isFolder() && archive.entries().size() == 1 && archive.read(archive.entries()[0]) == text, "packing in memory");
+    }
+    qoc::PackOptions wrong;
+    wrong.settings.chunk = 5;
+    expect(refuses([&] { qoc::pack(name, packed, wrong); }), "wrong options");
+    fs::remove_all(base);
+    std::println("files OK");
 }
 
 // The end of the file follows from the sizes in the headers, so no end marker is needed.
@@ -368,6 +426,7 @@ int main(int argc, char** argv) {
     testFrozenFormat(create);
     testFolders();
     testDisk();
+    testFiles();
     testEnding();
     testLinked();
     testFilters();

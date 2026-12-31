@@ -1,6 +1,15 @@
+# There are three parts:
+#   qoc::qoc, qoc::crypt   the library for C++, headers only: #include <qoc/qoc_files.hpp>
+#   qoc::c                 the same for C and other languages, a shared library: #include <qoc/qoc.h>
+#   qoc                    the program for the command line
+# In a project that adds this one, the last two are built only if something there needs them.
+if(NOT PROJECT_IS_TOP_LEVEL)
+    set(only_if_needed EXCLUDE_FROM_ALL)
+endif()
+
 find_package(Threads REQUIRED)
 
-# The library is headers only: #include <qoc/qoc.hpp>
+# ---- The library for C++ ----
 add_library(qoc_lib INTERFACE)
 add_library(qoc::qoc ALIAS qoc_lib)
 target_include_directories(qoc_lib INTERFACE include)
@@ -13,7 +22,7 @@ if(MINGW)
     target_link_libraries(qoc_lib INTERFACE stdc++exp)
 endif()
 
-# Encryption: #include <qoc/qoc_crypt.hpp>. The version of the library is given by its hash, so nobody can replace it.
+# Encryption: link with qoc::crypt instead of qoc::qoc. The version of the library is given by its hash, so nobody can replace it.
 if(QOC_ENCRYPTION)
     include(${PROJECT_SOURCE_DIR}/cmake/get_cpm.cmake)
     CPMAddPackage(
@@ -38,20 +47,22 @@ if(QOC_ENCRYPTION)
     endif()
 endif()
 
-# The library for C and other languages: #include <qoc/qoc.h>, link with qoc::c
-add_library(qoc_c SHARED src/qoc_c.cpp)
+# ---- The library for C ----
+add_library(qoc_c SHARED ${only_if_needed} src/qoc_c.cpp)
 add_library(qoc::c ALIAS qoc_c)
 target_link_libraries(qoc_c PRIVATE qoc::qoc $<TARGET_NAME_IF_EXISTS:qoc::crypt>)
 target_include_directories(qoc_c INTERFACE include)
 target_compile_definitions(qoc_c PRIVATE QOC_BUILD)
 set_target_properties(qoc_c PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
-# The qoc program
-add_executable(qoc src/main.cpp)
+# ---- The program ----
+add_executable(qoc ${only_if_needed} src/main.cpp)
 target_link_libraries(qoc PRIVATE qoc::qoc $<TARGET_NAME_IF_EXISTS:qoc::crypt>)
 if(MINGW)
     target_link_options(qoc PRIVATE -municode)
 endif()
 
-install(TARGETS qoc qoc_c)
-install(DIRECTORY include/ DESTINATION include)
+if(PROJECT_IS_TOP_LEVEL)
+    install(TARGETS qoc qoc_c)
+    install(DIRECTORY include/ DESTINATION include)
+endif()

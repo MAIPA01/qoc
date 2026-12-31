@@ -28,7 +28,31 @@ public:
     virtual ~Sink() = default;
     virtual void write(View data) = 0;
     virtual void finish() = 0;  // call after the last write
+    virtual void change(std::uint64_t place, View data) = 0;  // changes bytes written before; they have to lie in the first package. Call after finish
     virtual std::uint64_t written() const = 0;
+};
+
+// Packed data in memory. It is not copied, so it has to stay where it is.
+class MemorySource : public Source {
+public:
+    explicit MemorySource(View data) : data_(data) {}
+    void read(std::uint64_t place, std::span<Byte> out) override {
+        if (place > data_.size() || out.size() > data_.size() - place) fail("the file is cut off");
+        std::ranges::copy(data_.subspan(static_cast<size_t>(place), out.size()), out.begin());
+    }
+    bool endsAt(std::uint64_t place) override { return place == data_.size(); }
+
+private:
+    View data_;
+};
+
+class MemorySink : public Sink {
+public:
+    Bytes data;
+    void write(View part) override { append(data, part); }
+    void finish() override {}
+    void change(std::uint64_t place, View part) override { std::ranges::copy(part, data.begin() + static_cast<std::ptrdiff_t>(place)); }
+    std::uint64_t written() const override { return data.size(); }
 };
 
 inline fs::path partName(const fs::path& name, size_t number) {
@@ -118,8 +142,7 @@ public:
         close();
         finished_ = true;
     }
-    // Changes bytes written before; they have to lie in the first package. Call after finish.
-    void change(std::uint64_t place, View data) {
+    void change(std::uint64_t place, View data) override {
         std::fstream file(name_, std::ios::binary | std::ios::in | std::ios::out);
         file.seekp(static_cast<std::streamoff>(place));
         file.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));

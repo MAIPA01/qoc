@@ -54,6 +54,7 @@ constexpr size_t headerSize = 12, chunkHeaderSize = 18;
 constexpr size_t maxUnit = 255;
 constexpr size_t maxChunk = 64u << 20;
 constexpr size_t maxBlock = 256u << 20;  // a chain of linked chunks holds at most this much data, so that unpacking never needs more memory
+constexpr size_t minBlock = 1u << 20;
 
 enum Tag : Byte { Data = 0b00'000000, Copy2 = 0b010'00000, Diff = 0b011'00000, Copy = 0b1'0000000 };
 

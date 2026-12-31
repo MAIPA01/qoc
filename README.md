@@ -62,6 +62,7 @@ The program reads, packs and writes the data in blocks of 256 MB, so files and f
 
 | File | What it holds |
 |---|---|
+| `src/include/qoc/qoc_files.hpp` | everything together: packing and opening files and folders |
 | `src/include/qoc/qoc.hpp` | the format and unpacking, start reading here |
 | `src/include/qoc/qoc_encode.hpp` | packing |
 | `src/include/qoc/qoc_archive.hpp` | folders |
@@ -90,37 +91,65 @@ The key is derived from the password with Argon2id (256 MiB of memory, 3 passes)
 
 ## In your own program
 
-    #include <qoc/qoc_encode.hpp>
+There are three parts, and all of them can do the same:
 
-    qoc::Settings s;
-    s.level = qoc::Level::High;
-    qoc::Bytes packed = qoc::encode(data, s);
+| Part | What it is | How to use it |
+|---|---|---|
+| library for C++ | headers only | `#include <qoc/qoc_files.hpp>`, link with `qoc::qoc`, or with `qoc::crypt` to have passwords |
+| library for C and other languages | a shared library that calls the C++ one | `#include <qoc/qoc.h>`, link with `qoc::c` |
+| the `qoc` program | for the command line | see [Usage](#usage) |
 
-    auto unpacked = qoc::decode(packed);   // std::expected: the data or a description of the error
+To add QOC to a CMake project, put it in a folder of your project, for example as a git submodule:
 
-For unpacking alone, `qoc/qoc.hpp` is enough. In CMake: `target_link_libraries(program PRIVATE qoc::qoc)`.
+```cmake
+add_subdirectory(qoc)
+target_link_libraries(game PRIVATE qoc::crypt)
+```
 
-### From C and other languages
+### In C++
 
-`qoc/qoc.h` has functions for C99. They only call the C++ code, which is built as a shared library: `qoc_c.dll`, `libqoc_c.so` or `libqoc_c.dylib`. The program that uses it needs no C++, so it also suits Python, C#, Rust and older compilers.
+```cpp
+#include <qoc/qoc_files.hpp>
+
+qoc::PackOptions options;                     // everything the program can do is here
+options.settings.level = qoc::Level::High;
+options.single = true;
+options.password = "secret";
+qoc::pack("assets", "assets.qoc", options);   // a folder or a file
+
+const qoc::Archive archive("assets.qoc", "secret");
+for (const qoc::Entry& entry : archive.entries()) std::println("{} {}", entry.path, entry.size);
+if (const qoc::Entry* cat = archive.find("assets/cat.png")) qoc::Bytes data = archive.read(*cat);
+archive.extract("where");                     // or only some: archive.extract("where", {"assets/music"})
+```
+
+Errors are exceptions, `std::runtime_error`. For data in memory use `qoc::pack(data, options)` and `qoc::Archive(packed)`. To add nothing but unpacking in memory, `qoc/qoc.hpp` is enough: `qoc::decode(packed)`.
+
+### In C
 
 ```c
 #include <qoc/qoc.h>
 
-qoc_archive* archive = qoc_open("assets.qoc", NULL);  /* NULL: no password */
-if (!archive) { puts(qoc_error()); return 1; }
+qoc_options options = {0};                    /* zero always means the default */
+options.mode = QOC_HIGH;
+options.single = 1;
+options.password = "secret";
+if (!qoc_pack("assets", "assets.qoc", &options, NULL)) puts(qoc_error());
 
+qoc_archive* archive = qoc_open("assets.qoc", "secret");  /* NULL if there is no password */
+if (!archive) { puts(qoc_error()); return 1; }
 qoc_entry cat;
 size_t index = qoc_find(archive, "assets/cat.png");
 if (qoc_get(archive, index, &cat)) {
     void* data = malloc(cat.size);
-    if (qoc_read(archive, index, 0, data, cat.size, 1)) use(data, cat.size);
+    if (qoc_read(archive, index, 0, data, cat.size, 0)) use(data, cat.size);
     free(data);
 }
+qoc_extract(archive, "where", NULL, 0, 0, NULL);
 qoc_close(archive);
 ```
 
-There are also `qoc_encode` and `qoc_decode` for data in memory and `qoc_extract` for whole folders. To pack a folder, use the `qoc` program. In CMake: `target_link_libraries(program PRIVATE qoc::c)`.
+For data in memory there are `qoc_encode`, `qoc_decode` and `qoc_open_memory`. A program that uses this library needs only C99 and the file `qoc_c.dll`, `libqoc_c.so` or `libqoc_c.dylib`, so it also suits Python, C#, Rust and older compilers.
 
 ## How our encoder works
 
@@ -235,15 +264,14 @@ By kind of file, each one packed on its own:
 In your own program:
 
 ```cpp
-#include <qoc/qoc_disk.hpp>
+#include <qoc/qoc_files.hpp>
 
-qoc::DiskSource source("assets.qoc");
-const qoc::DiskFile file(source);                             // once; only the headers of chunks go to memory
-const std::vector<qoc::Entry> entries = qoc::readList(file);  // once: paths, sizes and places
-const qoc::Bytes cat = file.unpack(entries[7].start, entries[7].size, 1);  // reads only what it needs from the disk
+const qoc::Archive archive("assets.qoc");                 // once; only the list and the headers of chunks go to memory
+const qoc::Entry* cat = archive.find("assets/cat.png");
+const qoc::Bytes data = archive.read(*cat, 1);            // reads only what it needs from the disk
 ```
 
-A `DiskFile` may be used by one thread at a time. If the whole package is in memory, use `qoc::open` and `qoc::decodeRange` instead.
+An archive opened from the disk may be used by one thread at a time, one opened from memory by many at once.
 
 `qoc_bench FOLDER` measures this on your own files. `python tests/bench.py FOLDER --one-file` compares whole programs with the disk: qoc, RAR, tar and tar with zstd.
 
