@@ -1,0 +1,5 @@
+/* Linux: only the functions of qoc are visible outside, without the names of the C++ standard library compiled into it */
+{
+	global: qoc_*;
+	local: *;
+};

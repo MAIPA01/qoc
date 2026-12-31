@@ -1,0 +1,51 @@
+---
+# Disabled: easily-swappable-parameters, macro-parentheses (macros with format arguments), reserved-identifier (internal
+# macros start with _QOC_), DeprecatedOrUnsafeBufferHandling (asks for Annex K, which only MSVC has), identifier length,
+# magic numbers, cognitive complexity, pragma-once (headers have it and a guard), concise preprocessor directives (#elifdef is
+# only in C23).
+Checks: >-
+  -*,
+  clang-diagnostic-*,
+  clang-analyzer-*,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-macro-parentheses,
+  -bugprone-reserved-identifier,
+  performance-*,
+  portability-*,
+  -portability-avoid-pragma-once,
+  readability-*,
+  -readability-braces-around-statements,
+  -readability-avoid-nested-conditional-operator,
+  -readability-function-cognitive-complexity,
+  -readability-identifier-length,
+  -readability-isolate-declaration,
+  -readability-magic-numbers,
+  -readability-named-parameter,
+  -readability-uppercase-literal-suffix,
+  -readability-math-missing-parentheses,
+  -readability-trailing-comma,
+  -readability-use-concise-preprocessor-directives
+
+WarningsAsErrors: ''
+FormatStyle: file
+
+CheckOptions:
+  readability-identifier-naming.StructCase:                   lower_case
+  readability-identifier-naming.UnionCase:                    lower_case
+  readability-identifier-naming.EnumCase:                     lower_case
+  readability-identifier-naming.TypedefCase:                  lower_case
+  readability-identifier-naming.FunctionCase:                 lower_case
+  readability-identifier-naming.LocalVariableCase:            lower_case
+  readability-identifier-naming.ParameterCase:                lower_case
+  readability-identifier-naming.VariableCase:                 lower_case
+  readability-identifier-naming.PublicMemberCase:             lower_case
+  readability-identifier-naming.GlobalVariableCase:           UPPER_CASE
+  readability-identifier-naming.GlobalConstantCase:           UPPER_CASE
+  readability-identifier-naming.StaticVariableCase:           UPPER_CASE
+  readability-identifier-naming.EnumConstantCase:             UPPER_CASE
+  readability-identifier-naming.MacroDefinitionCase:          UPPER_CASE
+  readability-identifier-naming.MacroDefinitionIgnoredRegexp: '^_?[A-Z][A-Z0-9_]*_?$'
+  readability-implicit-bool-conversion.AllowPointerConditions: true
+  readability-function-size.LineThreshold:                    200
