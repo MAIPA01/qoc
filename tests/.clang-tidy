@@ -1,0 +1,15 @@
+---
+# tests intentionally use moved-from objects, many literals, test framework macros and values of enums without a name
+InheritParentConfig: true
+Checks: >-
+  -bugprone-random-generator-seed,
+  -bugprone-signed-bitwise,
+  -bugprone-throwing-static-initialization,
+  -bugprone-unchecked-optional-access,
+  -bugprone-use-after-move,
+  -clang-analyzer-optin.core.EnumCastOutOfRange,
+  -modernize-use-designated-initializers,
+  -performance-enum-size,
+  -readability-convert-member-functions-to-static,
+  -readability-function-size,
+  -readability-identifier-naming
