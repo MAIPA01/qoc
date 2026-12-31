@@ -259,3 +259,13 @@ How many percentage points the packed size grows in `high` when one element is s
 | Distances | 57% | 27% | 0% | 33% | 7% | 28% |
 | Differences (DIFF) | 0% | 0% | 61% | 16% | 58% | 1% |
 | New bytes (DATA) | 12% | 50% | 34% | 46% | 16% | 49% |
+
+## License
+
+QOC is free to use, change and share, also in commercial projects, under the [BSD 3-Clause License with Attribution Requirement](LICENSE). In short:
+
+- keep the copyright notice and the license text in the source code, and add them to the documentation of a program that uses QOC;
+- say that the original was created by Patryk Antosik (MAIPA01) if you share a changed version or mention QOC in advertising;
+- the unchanged code may not be sold on its own, only as a part of a larger project.
+
+The license text decides, not this summary. Encryption uses [Monocypher](https://monocypher.org), which has its own license (BSD 2-Clause or CC0).
