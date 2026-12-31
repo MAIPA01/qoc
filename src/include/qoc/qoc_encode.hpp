@@ -43,9 +43,12 @@ constexpr size_t border = 48;  // chunks start only every this many bytes, so as
 struct SegmentSizes {
     size_t size, past;
 };
-constexpr SegmentSizes segmentSizes(Level level) {
+constexpr SegmentSizes segmentSizes(Level level, size_t all) {
     if (level == Level::Fast) return {maxChunk, 0};
-    if (level == Level::Ultra) return {2 << 20, 2 << 20};
+    if (level == Level::Ultra) {
+        const size_t size = std::clamp<size_t>(all / 16, 1 << 20, 2 << 20);  // smaller for less data, so that all cores have work
+        return {size, size};
+    }
     return {1 << 20, 512 << 10};
 }
 
@@ -196,7 +199,7 @@ public:
 
     // The first `past` units are data before the chunk: we search in them, but not for them.
     Tree(View in, size_t unit, size_t past)
-        : in_(in), unit_(unit), past_(past), recent_(in, unit, 3, 1 << 14, none), roots_(in, unit, 4, std::bit_ceil(std::clamp<size_t>(in.size() / unit, 1 << 10, 1 << 20)), none), children_(in.size() / unit, {none, none}) {
+        : in_(in), unit_(unit), past_(past), recent_(in, unit, 3, 1 << 14, none), roots_(in, unit, 5, std::bit_ceil(std::clamp<size_t>(in.size() / unit, 1 << 10, 1 << 20)), none), children_(in.size() / unit, {none, none}) {
         for (size_t first = 0; first < past; first += together) searchTogether(first);
     }
 
@@ -218,11 +221,13 @@ private:
     // A search for one place, interrupted after every step.
     struct Walk {
         const Byte* now;
+        bool running;
+        Walk* next;  // waits for the end of this search
         size_t pos, limit, longest, steps, found;
         std::uint32_t old;                   // the place to compare with in the next step
         std::array<std::uint32_t*, 2> link;  // the next place is attached here: [0] a larger one, [1] a smaller one
         std::array<size_t, 2> same;          // this many bytes certainly match in each of these branches
-        std::array<Match, depth + 1> matches;
+        std::array<Match, depth + 2> matches;  // one more, because we first write and then decide whether it counts
     };
 
     bool canSearch(size_t pos) const { return pos < children_.size() && pos * unit_ + 8 <= in_.size(); }
@@ -232,31 +237,36 @@ private:
         prefetch(&children_[place]);
     }
 
+    // Two searches in the same tree must not mix, so the later one waits until the earlier one is over.
+    // The others go on, because they are in different trees.
     void searchTogether(size_t first) {
         first_ = first;
         std::array<Walk*, together> active;
         size_t count = 0;
-        auto finish = [&] {
-            while (count > 0)
-                for (size_t i = 0; i < count;)
-                    if (step(*active[i])) ++i;
-                    else active[i] = active[--count];
-        };
         for (size_t i = 0; i < together; ++i) {
             const size_t pos = first + i;
             Walk& walk = walks_[i];
             walk.found = 0;
+            walk.running = false;
             if (canSearch(pos + together)) {
                 prefetch(&roots_[pos + together]);
                 prefetch(&recent_[pos + together]);
             }
-            if (!canSearch(pos)) continue;
-            // Searches can only be safely interleaved in different trees.
-            if (roots_[pos] != none && roots_[pos] >= first) finish();
+            if (!canSearch(pos) || (pos < past_ && pos % 2 != 0)) continue;  // half of the data before the segment is enough
             start(walk, pos);
-            active[count++] = &walk;
+            if (walk.old != none && walk.old >= first && walks_[walk.old - first].running) walks_[walk.old - first].next = &walk;
+            else active[count++] = &walk;
         }
-        finish();
+        while (count > 0)
+            for (size_t i = 0; i < count;) {
+                Walk& walk = *active[i];
+                if (step(walk)) {
+                    ++i;
+                    continue;
+                }
+                walk.running = false;
+                active[i] = walk.next ? walk.next : active[--count];
+            }
     }
 
     // `pos` becomes the root, and the old root is the first place to compare with.
@@ -264,6 +274,8 @@ private:
         const auto place = static_cast<std::uint32_t>(pos);
         walk.now = in_.data() + pos * unit_;
         walk.pos = pos;
+        walk.running = true;
+        walk.next = nullptr;
         walk.limit = std::min(compared * unit_, in_.size() - pos * unit_);
         walk.steps = walk.longest = 0;
         walk.link = {&children_[pos][1], &children_[pos][0]};
@@ -274,25 +286,34 @@ private:
         if (const std::uint32_t old = std::exchange(recent_[pos], place); old != none) offer(walk, old, 0);
     }
 
-    // Compares with the place `old` and remembers it if it gives the longest copy.
+    // Compares with the place `old` and remembers it if it gives the longest copy. Almost without `if`, because the
+    // processor could not guess the answers.
     size_t offer(Walk& walk, std::uint32_t old, size_t same) {
         const Byte* then = in_.data() + size_t{old} * unit_;
-        same += commonBytes(then + same, walk.now + same, walk.limit - same);
-        if (same > walk.longest) {
-            walk.longest = same;
-            size_t bytes = same;
-            if (same == walk.limit) {  // the whole compared part matches, so look further
-                const size_t end = std::min(maxCount * unit_, in_.size() - walk.pos * unit_);
-                bytes += commonBytes(then + same, walk.now + same, end - same);
-            }
-            walk.matches[walk.found++] = {static_cast<std::uint32_t>(walk.pos - old), static_cast<std::uint32_t>(bytes)};
+        if (same + 16 <= walk.limit) {
+            const std::uint64_t low = load<std::uint64_t>(then + same) ^ load<std::uint64_t>(walk.now + same);
+            const std::uint64_t high = load<std::uint64_t>(then + same + 8) ^ load<std::uint64_t>(walk.now + same + 8);
+            const std::uint64_t first = low ? low : high;
+            const size_t skipped = low ? 0 : 8;
+            same += skipped + static_cast<size_t>(std::countr_zero(first)) / 8;  // 64 zeros, that is 8 bytes, if there is no difference
+            if (first == 0) [[unlikely]] same += commonBytes(then + same, walk.now + same, walk.limit - same);
+        } else {
+            same += commonBytes(then + same, walk.now + same, walk.limit - same);
         }
+        size_t bytes = same;
+        if (same == walk.limit && same > walk.longest) {  // the whole compared part matches, so look further
+            const size_t end = std::min(maxCount * unit_, in_.size() - walk.pos * unit_);
+            bytes += commonBytes(then + same, walk.now + same, end - same);
+        }
+        walk.matches[walk.found] = {static_cast<std::uint32_t>(walk.pos - old), static_cast<std::uint32_t>(bytes)};
+        walk.found += same > walk.longest;
+        walk.longest = std::max(walk.longest, same);
         return same;
     }
 
     // One step down the tree. Returns false when the search is over.
     bool step(Walk& walk) {
-        if (walk.old == none || walk.steps++ == (walk.pos < past_ ? depth / 2 : depth)) {  // less effort for the data before the segment
+        if (walk.old == none || walk.steps++ == depth) {
             *walk.link[0] = *walk.link[1] = none;
             return false;
         }
@@ -316,7 +337,7 @@ private:
 
     View in_;
     size_t unit_, past_;
-    LastPlaces recent_, roots_;  // three and four equal bytes
+    LastPlaces recent_, roots_;  // three and five equal bytes
     std::vector<std::array<std::uint32_t, 2>> children_;
     std::array<Walk, together> walks_;
     size_t first_ = ~size_t{0} - together + 1;  // walks_ are for the places from `first_` on; none at the start
@@ -733,7 +754,7 @@ public:
     }
 
 private:
-    static constexpr float remembered = 30000;
+    static constexpr float remembered = 15000;
 
     template <size_t N>
     static void setPrices(const std::array<float, N>& counts, std::array<std::uint32_t, N>& prices) {
@@ -943,7 +964,7 @@ BlockWriter packSegment(const Segment& segment, const Settings& s, const ChunkSe
     auto plan = [&](const Segment& part, BlockWriter& out) { planBest<Fixed>(part, c.unit, diffStep, costs, useDiff, s.level == Level::Ultra, average, out); };
     // The best blocks are different from the quick ones, so we first practice on the beginning, only to learn better costs.
     Segment beginning = segment;
-    beginning.data = in.first(std::min(in.size() / 8, size_t{128} << 10));
+    beginning.data = in.first(std::min(in.size() / 4, size_t{256} << 10));
     beginning.past = 0;
     BlockWriter practice(beginning.data, c.unit, segment.continues);
     plan(beginning, practice);
@@ -1266,7 +1287,7 @@ inline void encodeChain(View in, std::span<const Piece> pieces, const Settings& 
     std::vector<Job> jobs;
     std::vector<std::vector<BlockWriter>> written(pieces.size());
     std::vector<std::atomic<size_t>> missing(pieces.size());
-    const SegmentSizes sizes = segmentSizes(s.level);
+    const SegmentSizes sizes = segmentSizes(s.level, pieces.back().start + pieces.back().size - pieces.front().start);
     auto segmentStart = [&](size_t i, size_t k) { return pieces[i].size * k / written[i].size() / pieces[i].settings.unit * pieces[i].settings.unit; };
     for (size_t i = 0; i < pieces.size(); ++i) {
         const size_t count = (pieces[i].size - 1) / sizes.size + 1;
