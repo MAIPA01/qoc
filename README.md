@@ -1,47 +1,215 @@
-# QOC – Quite OK Compression
+# QOC - Quite OK Compression
 
-A simple and fast format for lossless compression of any data, inspired by QOI. Written in C++23. The only external library is Monocypher, and only encryption needs it.
+<p align="center"><img src="docs/images/qoc-logo.svg" alt="QOC" width="320"></p>
 
-The format is frozen as version 1: every file packed by this program will stay readable. A future format would get a new name, `qoc2`.
+[![CI](https://github.com/MAIPA01/qoc/actions/workflows/ci.yml/badge.svg)](https://github.com/MAIPA01/qoc/actions/workflows/ci.yml)
+[![Documentation](https://github.com/MAIPA01/qoc/actions/workflows/docs.yml/badge.svg)](https://maipa01.github.io/qoc/)
+[![Coverage](https://img.shields.io/endpoint?url=https://maipa01.github.io/qoc/coverage/badge.json)](https://maipa01.github.io/qoc/coverage/)
+[![Version](https://img.shields.io/github/v/tag/MAIPA01/qoc?sort=semver&label=version)](https://github.com/MAIPA01/qoc/tags)
+[![License](https://img.shields.io/badge/license-BSD--3--Clause%20%2B%20attribution-blue)](LICENSE)
+![C++](https://img.shields.io/badge/C%2B%2B-20%20%7C%2023%20%7C%2026-00599C?logo=cplusplus)
+![C](https://img.shields.io/badge/C-99%20%7C%2011%20%7C%2017%20%7C%2023-A8B9CC?logo=c)
+![Modules](https://img.shields.io/badge/C%2B%2B20%20modules-import%20qoc-00599C)
+![CMake](https://img.shields.io/badge/CMake-3.23%2B-064F8C?logo=cmake)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
+![Compilers](https://img.shields.io/badge/compilers-GCC%20%7C%20Clang%20%7C%20Apple%20Clang%20%7C%20MSVC%20%7C%20clang--cl-lightgrey)
 
-## Who is it for?
+## About
 
-QOC is at its best with raw, uncompressed data full of numbers: pixels, sound, video frames, tables, measurements and programs. It is meant for data that is packed once and read many times.
+**QOC** is a simple and fast format for lossless compression of any data, inspired by QOI: libraries for C++ and C, and a
+program for the command line. [Documentation](https://maipa01.github.io/qoc/ "Documentation"),
+[coverage report](https://maipa01.github.io/qoc/coverage/ "Coverage"), specification of the format in
+[English](docs/qoc-specification-en.pdf) and [Polish](docs/qoc-specification-pl.pdf).
+
+| Part | What it is | CMake target | Include |
+|:--|:--|:--|:--|
+| **library for C++** | headers only, C++20 or newer, also a module | `qoc::qoc`, with passwords `qoc::crypt` | `<qoc/qoc.hpp>`, `import qoc;` |
+| **library for C** and other languages | a compiled library that covers the one for C++, C99 or newer | `qoc::qoc_c` | `<qoc/qoc.h>` |
+| **the `qoc` program** | made of the library for C++ | `qoc_cli` | |
+
+All three can do the same. The format is frozen as version 1: every file packed today will stay readable. A future format would
+get a new name, `qoc2`.
+
+### Who is it for?
+
+QOC is at its best with raw, uncompressed data full of numbers: pixels, sound, video frames, tables, measurements and programs.
+It is meant for data that is packed once and read many times.
 
 It is a good choice for:
 
-- **Games and programs** that keep a mix of raw assets in one package. If the game loads files one at a time, pack with `--single`: see [one file from a folder](#one-file-from-a-folder). On our test folder it made smaller files than `zstd -19`, thanks to WAV sound and, by a little, textures in BC formats.
-- **Measurements and simulations**: records from sensors, scientific arrays, binary logs of any size. Our test records shrink to 12%, while `zstd --ultra -22` stops at 31%.
-- **Learning.** The whole format fits on three pages, and the code is short and commented.
-- **Your own projects** in C++ that need a small library made of headers only.
+- **Games and programs** that keep a mix of raw assets in one package. If the game loads files one at a time, pack with
+  `--single`: a file of 4 KB comes out in about 0.01 ms ([numbers](docs/pages/comparison.md)). On our test folder it made smaller
+  files than `zstd -19`, thanks to WAV sound and, by a little, textures in BC formats.
+- **Measurements and simulations**: records from sensors, scientific arrays, binary logs of any size. Our test records shrink to
+  12%, while `zstd --ultra -22` stops at 31%.
+- **Learning.** The whole format fits on three pages, and the code is commented.
+- **Your own projects** in C++ or C that need a small library.
 
 Choose something else for:
 
-- **Files that are already compressed**: JPG, PNG, MP4, MP3, ZIP. QOC cannot make them noticeably smaller. The same goes for Ogg sound.
+- **Files that are already compressed**: JPG, PNG, MP4, MP3, Ogg, ZIP. QOC cannot make them noticeably smaller.
 - **Text, source code and ordinary folders.** zstd makes smaller files here, and its quicker modes also unpack faster.
 - **Only photos or only music.** A format made for one kind of data wins, for example FLAC for music.
 - **Many tiny files packed one by one.** Below 4 KB zstd makes smaller files. Pack them together as a folder instead.
-- **Important backups.** The format is new, and only this program can read it.
+- **Important backups.** The format is new, and only this project can read it.
 
-See [how it compares with other programs](#how-it-compares-with-other-programs) for the numbers.
+## Requirements
 
-## Building
+- **C++ standard** (library for C++): **C++20** or newer. The newest available standard is detected automatically. The interface
+  and the packed files are the same in every standard.
+- **C standard** (library for C): the header works from **C99** to **C23** and in C++. The standard is detected automatically:
+  C23 adds warnings about ignored results (`[[nodiscard]]`) and enums with a fixed type. The library itself is written in C++20, so
+  building it needs a C++ compiler, but a program that uses the finished shared library does not.
+- **Supported platforms**: **Windows, macOS and Linux** - tested with GCC, Clang, Apple Clang, MSVC and clang-cl.
+- **Compilers**: the oldest versions tested in CI, older ones may work, but they are not supported:
 
-You need CMake 3.21, Ninja and Clang 19 or newer.
+  | Compiler | C++20 | C++23 | C++26 |
+  |:-----------------------------------------------------|:-----:|:-----:|:-----:|
+  | GCC | 11 | 12 | 14 |
+  | Clang | 16 | 17 | 17 |
+  | Apple Clang (Xcode) | 16 | 16 | 16 |
+  | MSVC 19.44, toolset 14.44 (Visual Studio 2022 17.14) | ✓ | ✓ | ✓ |
 
-    cmake --preset release
-    cmake --build --preset release
-    ctest --preset release
+  clang-cl: the version required by the standard library of the installed Visual Studio. Clang 16 and 17 cannot compile
+  libstdc++ 14, use an older one. GCC 11 and 12 with `-Wall` warn about `#pragma region` in the headers of a subproject, add it
+  as `SYSTEM` (CMake 3.25+) to hide the warnings.
+- **Dependencies**, downloaded automatically with CPM: [mstd](https://github.com/MAIPA01/mstd) 3.3.1 with
+  [{fmt}](https://github.com/fmtlib/fmt) for the library for C++, [Monocypher](https://monocypher.org) 4.0.3 for encryption. The
+  library for C contains them, so its users need nothing else.
+- **CMake**: 3.23+ (3.28+ for C++ modules).
 
-The program is built as `build/release/src/qoc`. The preset `debug` gives a version for debugging in `build/debug`.
+## Options
 
-If the `clang++` in your system is older than 19, give the name of a newer one: `cmake --preset release -DCMAKE_CXX_COMPILER=clang++-19`.
+### Library options
 
-The first configuration downloads the Monocypher library for encryption. Without internet access, add `-DQOC_ENCRYPTION=OFF`.
+| Option | Default | Description |
+|:--|:--:|:--|
+| `QOC_ENABLE_ENCRYPTION` | `ON` | passwords: the target `qoc::crypt`, also in the library for C and the program |
+| `QOC_BUILD_C` | top-level only | build the library for C (`qoc::qoc_c`) |
+| `QOC_BUILD_SHARED` | `BUILD_SHARED_LIBS`, `ON` when it is not set | build the library for C as a shared library |
+| `QOC_BUILD_PROJECTS` | top-level only | build the `qoc` program |
 
-GCC 14 works too: `cmake -B build/gcc -DCMAKE_CXX_COMPILER=g++-14`. Tested on Linux; on Windows it builds with Clang and passes the benchmark.
+### External libraries options
 
-## Usage
+| Option | Default | Description |
+|:--|:--:|:--|
+| `QOC_MSTD_EXTERNAL` | `OFF` | use an installed mstd (`find_package`, tested and compatible mstd version: 3.3.1) instead of CPM, it is not installed then |
+| `QOC_MONOCYPHER_EXTERNAL` | `OFF` | use Monocypher from the folder `QOC_MONOCYPHER_DIR` (tested and compatible version: 4.0.3) |
+
+### Project developing options
+
+| Option | Default | Description |
+|:--|:--:|:--|
+| `QOC_BUILD_TESTS` | top-level only | build the tests |
+| `QOC_BUILD_EXAMPLES` | top-level only | build the examples (tests with `QOC_BUILD_TESTS`) |
+| `QOC_BUILD_MODULES` | `OFF` | build the C++20 module `import qoc;` (`qoc::modules`) |
+| `QOC_BUILD_BENCHMARKS` | `OFF` | build `qoc-benchmarks` and `qoc-data-benchmark` ([details](#benchmarks)) |
+| `QOC_BUILD_COVERAGE` | `OFF` | LLVM coverage and the `coverage_report_qoc-tests` target (Clang) |
+| `QOC_BUILD_FUZZERS` | `OFF` | build the libFuzzer targets `fuzz_decode` and `fuzz_encode` (Clang) |
+| `QOC_ENABLE_SANITIZERS` | `OFF` | AddressSanitizer and UndefinedBehaviorSanitizer (GCC, Clang) |
+| `QOC_ENABLE_THREAD_SANITIZER` | `OFF` | ThreadSanitizer (GCC, Clang), not together with `QOC_ENABLE_SANITIZERS` |
+| `QOC_BUILD_DOCUMENTATION` | `OFF` | the `qoc_docs` target (Doxygen) |
+| `QOC_ENABLE_CLANG_TIDY` | `OFF` | run clang-tidy while building (`QOC_CLANG_TIDY_WARNINGS_AS_ERRORS`, `ON`) |
+| `QOC_ENABLE_CLANG_FORMAT` | top-level only | the `qoc_format` and `qoc_format_check` targets |
+| `QOC_INSTALL` | top-level only | generate install rules |
+| `QOC_INSTALL_TEST` | `OFF` | build the tests and examples against an installed qoc (`CMAKE_PREFIX_PATH`) |
+
+## Installation
+
+### As subproject (CPM, FetchContent, add_subdirectory)
+
+A project that adds qoc gets only the libraries it asks for: tests, examples and the program are built only when qoc is the
+top-level project.
+
+#### CPM.cmake (recommended)
+
+```cmake
+include(cmake/CPM.cmake) # https://github.com/cpm-cmake/CPM.cmake#adding-cpm
+CPMAddPackage("gh:MAIPA01/qoc@2.0.0")
+
+target_link_libraries(game PRIVATE qoc::crypt) # or qoc::qoc, without passwords
+```
+
+For the library for C turn it on, and choose between a shared and a static one:
+
+```cmake
+CPMAddPackage(NAME qoc GITHUB_REPOSITORY MAIPA01/qoc GIT_TAG v2.0.0 OPTIONS "QOC_BUILD_C ON" "QOC_BUILD_SHARED OFF")
+
+target_link_libraries(tool PRIVATE qoc::qoc_c)
+```
+
+A program that links the static one has to be linked by a C++ compiler: CMake does it itself when the project has `CXX` in its
+languages.
+
+#### FetchContent
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(qoc GIT_REPOSITORY https://github.com/MAIPA01/qoc.git GIT_TAG v2.0.0)
+FetchContent_MakeAvailable(qoc)
+```
+
+#### add_subdirectory
+
+```cmake
+add_subdirectory(qoc) # for example a git submodule
+```
+
+### Installed package (find_package)
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQOC_BUILD_TESTS=OFF -DQOC_BUILD_EXAMPLES=OFF
+cmake --build build
+cmake --install build --prefix <folder>
+```
+
+Packages for Linux, Windows and macOS are also in [releases](https://github.com/MAIPA01/qoc/releases). They have the program and
+both libraries; the library for C++ needs an installed mstd next to them. Point `CMAKE_PREFIX_PATH` at the folder:
+
+```cmake
+find_package(qoc 2.0 REQUIRED COMPONENTS crypt) # library for C++
+target_link_libraries(game PRIVATE qoc::crypt)
+
+find_package(qoc_c 2.0 REQUIRED)                # library for C
+target_link_libraries(tool PRIVATE qoc::qoc_c)
+```
+
+| Component of `qoc` | Target | Description |
+|:--|:--|:--|
+| `crypt` | `qoc::crypt` | the library with passwords |
+| `modules` | `qoc::modules` | `import qoc;` from the installed interface (CMake 3.28+, Ninja or Visual Studio) |
+
+## C++ modules
+
+With `QOC_BUILD_MODULES` (or the component `modules`) link `qoc::modules` and write `import qoc;` instead of `#include
+<qoc/qoc.hpp>`. Macros are not exported: include `<qoc/config.hpp>` for `QOC_VERSION`. Operators of `std::vector`, which
+`qoc::buffer` is, need `#include <vector>`. Tested with Clang 18 and 23, GCC 16 and MSVC.
+
+## Features
+
+- **Four modes**: `Fast`, `High`, `Max` and `Ultra`, from the quickest to the smallest result. Unpacking is quick after each.
+- **Every chunk chooses its settings by itself**: the size of a unit and one of 8 filters, for pixels, sound, textures, tables and
+  programs. qoc never looks at names or headers of files.
+- **Folders** of any size, larger than memory too, with dates, and with marks of programs on Linux and macOS. The files are packed
+  together, or with `single` each on its own, so that any of them can be read at once.
+- **Reading a part**: only the needed chunks are read from the disk and unpacked.
+- **Packages**: a result cut into files of a chosen size.
+- **Passwords**: everything is encrypted, file names too ([details](#encryption-with-a-password)).
+- **Many threads**: packing and unpacking use all of them, and the result does not depend on their number. Many threads of your
+  program may use one archive at once.
+- **Safe with files from strangers**: a damaged file is refused and never crashes the program, and nothing is unpacked outside the
+  chosen folder or over existing files. Fuzzers and sanitizers check it.
+- **Errors are values**: `qoc::expected` in C++ and `qoc_result_t` in C, with a code for the program and a message for people. The
+  library for C++ throws no exceptions of its own and works with `-fno-exceptions`.
+
+Unpacking keeps some memory in every thread for the next call; `qoc::release_thread_memory()` gives it back.
+
+How it works inside: [the encoder](docs/pages/encoder.md) and the [specification](docs/qoc-specification-en.pdf).
+Speed and sizes next to zstd, brotli, xz and RAR: [comparison](docs/pages/comparison.md).
+
+## Usage examples
+
+### The program
 
     qoc compress   photos photos.qoc              # a folder or a file; short: c
     qoc compress   file file.qoc                  # quick
@@ -52,271 +220,153 @@ GCC 14 works too: `cmake -B build/gcc -DCMAKE_CXX_COMPILER=g++-14`. Tested on Li
     qoc compress   huge huge.qoc -m high --block 32M    # for a computer with little memory
     qoc decompress photos.qoc where -f photos/cat.png
 
-Modes from the fastest: `fast`, `high`, `max`, `ultra`. All options: `qoc --help`.
+All options: `qoc --help`. Data is packed in blocks of 256 MB, so files may be larger than your memory. Packing 1.9 GB took 0.9 GB
+of memory in `high` on 2 threads, and unpacking took 0.45 GB or less. With `--block 32M` packing took 0.2 GB, and the result was
+larger: 27.8% instead of 22.7%.
 
-## Memory
-
-The program reads, packs and writes the data in blocks of 256 MB, so files and folders may be larger than your memory. Packing 1.9 GB took 0.9 GB of memory in `high` on 2 threads, and unpacking took 0.45 GB or less. `ultra` needs about 50 MB more for every thread. With `--block 32M` packing took 0.2 GB, and the result was larger: 27.8% instead of 22.7%.
-
-## Files
-
-| File | What it holds |
-|---|---|
-| `src/include/qoc/qoc_files.hpp` | everything together: packing and opening files and folders |
-| `src/include/qoc/qoc.hpp` | the format and unpacking, start reading here |
-| `src/include/qoc/qoc_encode.hpp` | packing |
-| `src/include/qoc/qoc_archive.hpp` | folders |
-| `src/include/qoc/qoc_disk.hpp` | packed files that stay on the disk, packages |
-| `src/include/qoc/qoc_crypt.hpp` | encryption with a password |
-| `src/include/qoc/huffman.hpp` | making bytes shorter with Huffman codes, with a detailed description |
-| `src/include/qoc/bytes.hpp` | reading and writing numbers, checksum |
-| `src/include/qoc/qoc.h`, `src/src/qoc_c.cpp` | functions for C and other languages |
-| `src/src/main.cpp` | the `qoc` program |
-| `tests/test.cpp` | tests; `qoc_test 30000` makes more random attempts |
-| `tests/format-1.qoc` | a file that every future version has to read |
-| `tests/bench.py` | comparison with zstd, tar and RAR on your computer |
-| `docs/` | the specification in [English](docs/qoc-specification-en.pdf) and [Polish](docs/qoc-specification-pl.pdf), the logo |
-
-## Encryption with a password
-
-    qoc compress photos photos.qoc -P
-
-The program asks for the password, also with `decompress` and `list`. A script can supply it on the input: `echo password | qoc ...`. Everything is encrypted, file names too. All that can be seen is that it is a QOC file, and its size.
-
-The key is derived from the password with Argon2id (256 MiB of memory, 3 passes), and the data is encrypted with XChaCha20-Poly1305. Both come from the Monocypher library. A file that was changed or cut off is rejected.
-
-- **A forgotten password cannot be recovered.**
-- The security depends on the password. A few random words work best.
-- The size of an archive reveals how well the data packed. Do not pack your secrets together with data that a stranger may have supplied.
-
-## In your own program
-
-There are three parts, and all of them can do the same:
-
-| Part | What it is | How to use it |
-|---|---|---|
-| library for C++ | headers only | `#include <qoc/qoc_files.hpp>`, link with `qoc::qoc`, or with `qoc::crypt` to have passwords |
-| library for C and other languages | a shared library that calls the C++ one | `#include <qoc/qoc.h>`, link with `qoc::c` |
-| the `qoc` program | for the command line | see [Usage](#usage) |
-
-To add QOC to a CMake project, put it in a folder of your project, for example as a git submodule:
-
-```cmake
-add_subdirectory(qoc)
-target_link_libraries(game PRIVATE qoc::crypt)
-```
-
-### In C++
+### C++
 
 ```cpp
-#include <qoc/qoc_files.hpp>
+#include <qoc/qoc.hpp>
 
-qoc::PackOptions options;                     // everything the program can do is here
-options.settings.level = qoc::Level::High;
+qoc::pack_options options;                    // everything the program can do is here
+options.settings.mode = qoc::pack_mode::High;
 options.single = true;
-options.password = "secret";
-qoc::pack("assets", "assets.qoc", options);   // a folder or a file
+options.password = "secret";                  // link qoc::crypt
+if (const auto done = qoc::pack("assets", "assets.qoc", options); !done) {
+	std::cerr << done.error().message() << '\n';
+}
 
-const qoc::Archive archive("assets.qoc", "secret");
-for (const qoc::Entry& entry : archive.entries()) std::println("{} {}", entry.path, entry.size);
-if (const qoc::Entry* cat = archive.find("assets/cat.png")) qoc::Bytes data = archive.read(*cat);
-archive.extract("where");                     // or only some: archive.extract("where", {"assets/music"})
+const auto archive = qoc::archive::open("assets.qoc", "secret");
+if (archive) {
+	if (const qoc::archive_entry* cat = archive->find("assets/cat.rgb")) {
+		const auto data = archive->read(*cat);  // qoc::expected<qoc::buffer>
+	}
+	const auto files = archive->extract("where", { "assets/music" }); // without the list: everything
+}
+
+const auto packed = qoc::encode(data);        // data in memory
+const auto back = qoc::decode(*packed);
 ```
 
-Errors are exceptions, `std::runtime_error`. For data in memory use `qoc::pack(data, options)` and `qoc::Archive(packed)`. To add nothing but unpacking in memory, `qoc/qoc.hpp` is enough: `qoc::decode(packed)`.
-
-### In C
+### C
 
 ```c
 #include <qoc/qoc.h>
 
-qoc_options options = {0};                    /* zero always means the default */
-options.mode = QOC_HIGH;
-options.single = 1;
-options.password = "secret";
-if (!qoc_pack("assets", "assets.qoc", &options, NULL)) puts(qoc_error());
+qoc_options_t options = { 0 }; /* zero always means the default */
+options.mode = QOC_MODE_HIGH;
+options.single = QOC_TRUE;
+if (qoc_pack("assets", "assets.qoc", &options, NULL) != QOC_SUCCESS) { puts(qoc_get_last_error_message()); }
 
-qoc_archive* archive = qoc_open("assets.qoc", "secret");  /* NULL if there is no password */
-if (!archive) { puts(qoc_error()); return 1; }
-qoc_entry cat;
-size_t index = qoc_find(archive, "assets/cat.png");
-if (qoc_get(archive, index, &cat)) {
-    void* data = malloc(cat.size);
-    if (qoc_read(archive, index, 0, data, cat.size, 0)) use(data, cat.size);
-    free(data);
-}
-qoc_extract(archive, "where", NULL, 0, 0, NULL);
-qoc_close(archive);
+qoc_archive_t* archive = NULL;
+if (qoc_archive_open("assets.qoc", NULL, &archive) != QOC_SUCCESS) { puts(qoc_get_last_error_message()); }
+size_t index = 0;
+char start[100];
+if (qoc_archive_find(archive, "assets/cat.rgb", &index) == QOC_SUCCESS
+	&& qoc_archive_read(archive, index, 0, start, sizeof(start), 0) == QOC_SUCCESS) { use(start); }
+qoc_archive_close(archive); /* NULL is fine */
 ```
 
-For data in memory there are `qoc_encode`, `qoc_decode` and `qoc_open_memory`. A program that uses this library needs only C99 and the file `qoc_c.dll`, `libqoc_c.so` or `libqoc_c.dylib`, so it also suits Python, C#, Rust and older compilers.
+`qoc_pack_memory` and `qoc_unpack_memory` work on data in memory. The shared library also suits Python, C#, Rust and others:
+[tests/c/abi_tests.py](tests/c/abi_tests.py) calls it from Python.
 
-## How our encoder works
+More programs are in [examples](examples).
 
-The file format is described in the [specification](docs/qoc-specification-en.pdf). It tells you how to read a file, but not how to make a small one. This section explains the choices our encoder makes. None of them are part of the format: any encoder that writes valid blocks is fine, and every file is decoded the same way. The code is in `src/include/qoc/qoc_encode.hpp`.
+### Encryption with a password
 
-### 1. Choose the settings
+    qoc compress photos photos.qoc -P
 
-The data is cut into pieces of 1 MB (2 MB in `fast` and `high`). For each piece the encoder looks for the best unit, filter and step:
+The program asks for the password, also with `decompress` and `list`. A script can supply it on the input:
+`echo password | qoc ...`. All that can be seen without it is that it is a QOC file, and its size.
 
-1. Take a small sample: 4 slices of 8 KB, spread evenly over the piece.
-2. Pack the sample in `fast` mode with units of 1, 2, 3, 4 and 8 bytes.
-3. Look for a step: test distances of up to 8192 units and count how often a unit differs only slightly from the one that far back. In an image this finds the pixel above.
-4. Try the step, the filters for x86 and 64-bit ARM programs, and the delta filter. Try separating the parts of blocks, as in textures and arrays of numbers, if the bytes of each part look much more alike than all bytes together. The delta stride is the distance of 1 to 64 bytes with the smallest average difference; the step found above is tried as well.
-5. If the best unit is 3 or 4 bytes, try the unit byte filter: subtract one byte of each unit from the two next to it, and then also the unit one step back. If delta with an even stride wins, try 16-bit prediction, which guesses each number from the two before it.
-6. If the best results are close, compare up to 3 of them again on a larger sample: 8 slices of 32 KB (16 KB in `fast`).
+The key is derived from the password with Argon2id (256 MiB of memory, 3 passes), and the data is encrypted with
+XChaCha20-Poly1305. Both come from the Monocypher library. A file that was changed or cut off is rejected.
 
-The encoder never looks at the type, name or header of a file. Every filter is only an operation on bytes, and the one that makes the sample smallest wins. The unit byte filter often wins for pixels and 16-bit prediction for sound, but the encoder does not know that. File extensions only decide the order of files in a folder.
+- **A forgotten password cannot be recovered.**
+- The security depends on the password. A few random words work best.
+- The size of an archive reveals how well the data packed. Do not pack your secrets together with data that a stranger may have
+  supplied.
 
-A piece of which more than a quarter repeats from far away takes the settings of the place it repeats, because with different ones the bytes would no longer match. The sample cannot show that either. If many repeats still join pieces with different settings, both go back to the default ones.
+## Benchmarks
 
-Anything other than the default unit without a filter must win by at least 3%, because samples can mislead. The x86 filter needs 11%: it breaks long repeats between similar programs, and a sample cannot show that.
-
-### 2. Split into chunks
-
-A new chunk starts with an empty memory for short repeats, so splitting has a price. A piece joins the previous area if that area's settings are at most about 6% worse for it than its own. Areas larger than the chunk limit are then split into equal parts, so that all threads get the same amount of work. The limit is 4 MB, or 8 MB for `ultra` and for folders in `fast`.
-
-Except in `fast`, chunks are linked: a chunk may copy from the chunks before it in the same block of 256 MB. This keeps many threads busy without losing distant repeats. Distances take 1, 2 or 4 bytes.
-
-### 3. Find repeats
-
-| Mode | How it searches |
-|---|---|
-| `fast` | one hash table that remembers the last place with the same first bytes; takes growing steps when nothing matches |
-| `high` | tables for the first 3, 4 and 8 bytes, plus links to up to 16 older places; also takes growing steps, but later than `fast` |
-| `max` | the same kind of tables, but larger; what makes it better is mostly how it chooses the blocks (step 4) |
-| `ultra` | a binary tree sorted by content, up to 24 steps deep |
-
-Several threads work on one chunk: each takes a segment of 1 MB. Before that it reads the 512 KB before the segment, so that short repeats at its start are not lost. In `ultra` a segment has 1 to 2 MB, more when there is more data, and it reads the same amount before it, but remembers only every second place there. `fast` does not divide chunks. The result does not depend on the number of threads.
-
-These searches do not look further. Long repeats from far away are found by a separate, very fast pass over all linked chunks. It remembers about every fourth place (every eighth in `high`), chosen by content instead of position, so two copies of the same data always share remembered places. In a folder, files are sorted by extension, which puts similar data close together.
-
-Walking down the tree compares the current data with places that are more and more similar, so long matches are found in a few steps. Most of that time is spent waiting for memory. The encoder therefore runs 32 searches at once and advances them in turn. Two searches in the same tree must not overlap, so the later one waits, while the others go on.
-
-### 4. Choose the blocks
-
-`fast` and `high` are greedy: at each position they take the block that saves the most bytes. A block that interrupts DATA must save one more byte, because DATA has to start again afterwards. `high` also looks one unit ahead: if a better block starts there, one more unit goes to DATA and the better block is taken. This is skipped for units of 3 bytes or more and for copies with a remembered distance.
-
-`max` and `ultra` look for the cheapest sequence of blocks, like the shortest route on a map. Positions are cities, blocks are roads, and the length of a road is its cost in bits:
-
-1. Pack the segment in `fast` mode and count the bytes in each stream. A frequent byte is cheap, a rare one is expensive. Then practice on the first quarter, at most 256 KB, to learn costs that suit the better blocks.
-2. Go through the data in windows of 16384 units. At each position try DATA, DIFF, COPY with one of the two remembered distances and every COPY the search finds, also shortened ones. Keep only the cheapest way to reach each position.
-3. Read the best route backwards and write its blocks.
-4. Count the bytes just written and update the costs, so they follow the data. Older counts slowly fade.
-
-A copy of 64 units or more is taken at once without trying shorter ones. Positions that are not cheaper to reach than the next one are skipped; `max` also skips those that are up to 2 bits cheaper.
-
-### 5. Shorten the bytes
-
-The parts of the blocks go to separate streams, and each stream is packed with Huffman codes in portions of 65536 bytes. The exact layout is in the specification, and `huffman.hpp` explains how the codes work. If a chunk does not get smaller, it is stored unchanged. An earlier version used rANS here. It made files up to 2% smaller, but unpacked the streams three times slower.
-
-New units go to one stream or to 16, chosen by the same byte of the previous unit. Neighbouring pixels and sound samples are similar, so each of the 16 streams holds bytes close to each other. The encoder estimates both sizes. Reading from 16 streams is slower, so `fast` and `high` use them only when the whole chunk gets at least 2% smaller.
-
-### Unpacking on many cores
-
-Each chunk is unpacked by one thread. `fast` does not link chunks, so all of them can be unpacked at once. In linked chunks a copy from the end of an earlier chunk would make a thread wait until that chunk is almost finished. `high` and `max` therefore leave out copies that would mean waiting for more than a quarter of a chunk, unless they cover more than 5% of the chunk. Files grow by about 1%, but according to our simulation unpacking on 4 or more cores becomes 2 to 3 times faster than on one, instead of 1.3 times. `ultra` takes every copy it finds, so it gains little from more cores.
-
-### How it compares with other programs
-
-Nine test inputs together: code, a program, records, photos, music, raw video and three folders. One thread, folders packed with `tar` for the programs that need it.
-
-| Program | Packed size | Packing | Unpacking |
-|---|---|---|---|
-| lz4 -9 | 47.7% | 29 MB/s | 905 MB/s |
-| zstd -3 | 38.9% | 189 MB/s | 770 MB/s |
-| zstd -9 | 34.7% | 55 MB/s | 749 MB/s |
-| zstd -19 --long=27 | 30.1% | 2.2 MB/s | 514 MB/s |
-| brotli -9 | 31.6% | 3.8 MB/s | 283 MB/s |
-| xz -6 | 28.0% | 2.1 MB/s | 68 MB/s |
-| RAR solid | 26.5% | 7.2 MB/s | 181 MB/s |
-| **qoc fast** | 32.4% | 50 MB/s | 308 MB/s |
-| **qoc high** | 26.4% | 20 MB/s | 357 MB/s |
-| **qoc max** | 24.9% | 7.9 MB/s | 329 MB/s |
-| **qoc ultra** | 24.3% | 3.8 MB/s | 326 MB/s |
-
-The advantage comes from raw pixels, sound, video and records. For code `zstd -19` makes smaller files (17.0% against 20.2% for `qoc high` and 17.7% for `qoc ultra`) and unpacks faster. On the three folders `zstd -19 --long=27` and `qoc ultra` are close: 27.3%, 31.9% and 15.9% against 27.8%, 32.2% and 16.6%. A format made for one kind of data also wins: FLAC packs the test music to 33%, `qoc high` to 45%.
-
-### One file from a folder
-
-Normally files of a folder are packed together, because similar files help each other. The price: to get one file, everything before it in its chain has to be unpacked. With `--single` every file is packed on its own, so any of them comes out at once, but the whole is larger. The format is the same.
-
-Measured on a folder like the ones in games: 1918 files, 183 MB, from the [Godot demo projects](https://github.com/godotengine/godot-demo-projects), with images turned into BC1 and BC3 textures. In memory, one thread, one file of 100–300 chosen at random:
-
-| way of packing | size | typical file (4 KB) | slowest file |
-|---|---|---|---|
-| `high` | 33.4% | 217 ms | 404 ms |
-| `fast` | 42.6% | 14 ms | 36 ms |
-| `high --single` | 42.7% | 0.011 ms | 1.3 ms |
-| `ultra --single` | 41.2% | 0.012 ms | 2.1 ms |
-| every file with `zstd -19` | 43.0% | 0.007 ms | 8 ms |
-| every file with zip | 48.5% | 0.016 ms | 11 ms |
-
-By kind of file, each one packed on its own:
-
-| kind | `high` | `ultra` | `zstd -19` | zip |
-|---|---|---|---|---|
-| WAV sound | 46.4% | 44.7% | 63.7% | 72.7% |
-| BC1 and BC3 textures | 35.4% | 34.1% | 36.5% | 40.2% |
-| GLB models | 26.2% | 22.8% | 23.5% | 32.4% |
-| scenes (text) | 18.9% | 18.0% | 16.9% | 18.6% |
-| Ogg sound | 93.3% | 92.6% | 92.3% | 99.6% |
-
-In your own program:
-
-```cpp
-#include <qoc/qoc_files.hpp>
-
-const qoc::Archive archive("assets.qoc");                 // once; only the list and the headers of chunks go to memory
-const qoc::Entry* cat = archive.find("assets/cat.png");
-const qoc::Bytes data = archive.read(*cat, 1);            // reads only what it needs from the disk
+```sh
+cmake --preset linux-clang-benchmarks # on Windows: x64-benchmarks
+cmake --build --preset linux-clang-benchmarks
+build/linux-clang-benchmarks/benchmarks/qoc-benchmarks             # both libraries, made up data
+build/linux-clang-benchmarks/benchmarks/qoc-data-benchmark FOLDER  # your own data in memory
+python benchmarks/compare.py FOLDER                                # next to zstd and RAR, with the disk
 ```
 
-An archive opened from the disk may be used by one thread at a time, one opened from memory by many at once.
+Results with a description of the data are in [comparison](docs/pages/comparison.md).
 
-`qoc_bench FOLDER` measures this on your own files. `python tests/bench.py FOLDER --one-file` compares whole programs with the disk: qoc, RAR, tar and tar with zstd.
+## Development
 
-### Where the time goes
+```sh
+git clone https://github.com/MAIPA01/qoc.git
+cd qoc
+cmake --preset linux-gcc-debug-cpp20        # or linux-clang-*, x64-*, msvc-x64-*, macos-clang-* (cmake --list-presets)
+cmake --build --preset linux-gcc-debug-cpp20
+ctest --preset linux-gcc-debug-cpp20
+```
 
-Share of the packing time, measured on a folder with Python code, libraries and fonts (matplotlib, 24 MB) on one thread:
+The presets cover every supported C++ standard, Debug and Release, on Linux (GCC, Clang), Windows (Clang x64/x86, MSVC x64) and
+macOS, and the checks below. `python3 tools/verify/verify.py` (`quick`) or `python3 tools/verify/verify.py full` runs the checks
+of CI locally on the same presets (logs in `build/verify/`).
 
-| Step | `fast` | `high` | `max` | `ultra` |
-|---|---|---|---|---|
-| Choose the settings | 24% | 16% | 18% | 10% |
-| Find repeats and choose the blocks | 58% | 66% | 70% | 84% |
-| of which: walking down the tree | – | – | – | 57% |
-| Find distant repeats | – | 11% | 5% | 2% |
-| Huffman codes | 13% | 4% | 2% | 1% |
-| Everything else | 5% | 3% | 5% | 3% |
+| Folder | What it holds |
+|:--|:--|
+| `src/cpp` | the library for C++; start reading in [`decode.hpp`](src/cpp/include/qoc/decode.hpp) |
+| `src/c` | the library for C |
+| `projects/cli` | the `qoc` program |
+| `tests` | `cpp`, `c`, `projects/cli`, `fuzz`, `modules`, `no_exceptions`, `install` and `data/format-1.qoc`, a file every future version has to read |
+| `benchmarks`, `examples`, `docs`, `tools` | what their names say |
 
-### What makes the file small
+- **Tests.** `qoc-tests` (GoogleTest) covers the library for C++, also without encryption; `qoc-c-api-tests-c99` to `-c23` are a
+  program in pure C in every standard; `qoc-c-abi-tests` uses the shared library from Python; `qoc-cli-tests` runs the program.
+- **Format.** `cmake --build <build> --target qoc_format` (or `qoc_format_check`), clang-format 23.1.5.
+- **clang-tidy.** `cmake --build --preset linux-clang-tidy --target all qoc_header_check`, clang-tidy 23.1.6.
+- **Coverage.** `cmake --build --preset linux-clang-coverage --target coverage_report_qoc-tests` writes an HTML report to
+  `build/linux-clang-coverage/coverage_report/index.html`; `python3 tools/coverage/check_coverage.py build/linux-clang-coverage
+  95 95 90` checks the minimums of CI.
+- **Install test.** `./install_test.sh` (or `install_test.bat`) installs qoc into `dist` and builds the tests against it.
+- **Sanitizers.** `linux-gcc-sanitizers`, `linux-clang-sanitizers` and `linux-clang-thread-sanitizer` (with
+  `TSAN_OPTIONS=halt_on_error=1`).
+- **Fuzzing.** `linux-clang-fuzzers`; run longer with `./build/linux-clang-fuzzers/tests/fuzz_decode corpus -max_total_time=120`.
+- **Module.** After a change of names in the API run `python3 tools/modules/generate_module.py`.
+- **Documentation.** `cmake --build --preset linux-docs --target qoc_docs` writes `build/linux-docs/docs/html/index.html`. The
+  documentation and the coverage report of `main` are published on GitHub Pages by [`docs.yml`](.github/workflows/docs.yml) (in the
+  settings of the repository: *Pages → Source: GitHub Actions*).
 
-How many percentage points the packed size grows in `high` when one element is switched off:
+### Versioning and releases
 
-| Element | Code | Program | Photos | Music (WAV) | Raw video | Folder |
-|---|---|---|---|---|---|---|
-| Size with everything | 20.1% | 35.1% | 51.0% | 45.4% | 21.0% | 30.5% |
-| Huffman codes | +4.3 | +7.8 | +14.0 | +13.0 | +4.8 | +5.7 |
-| Filters | 0 | +5.8 | +4.6 | +32.0 | 0 | 0 |
-| Linked chunks | +0.3 | +0.3 | 0 | 0 | +8.4 | +1.4 |
-| 16 streams for new units | 0 | +0.9 | +3.3 | +2.7 | +0.8 | +0.1 |
-| DIFF | 0 | 0 | +3.4 | +0.8 | +1.2 | 0 |
-| COPY2 | +0.1 | +0.5 | 0 | 0 | +0.1 | +0.4 |
+1. `python3 tools/update_version.py vx.y.z` sets the version of the library everywhere and adds a section to
+   [`CHANGELOG.md`](CHANGELOG.md).
+2. Fill in the section, it becomes the description of the release.
+3. `git tag vx.y.z && git push origin vx.y.z`: [`release.yml`](.github/workflows/release.yml) builds, checks and publishes the
+   packages. It fails when the tag, `CMakeLists.txt`, the headers or `CHANGELOG.md` do not match.
 
-### What the packed file consists of
+The version of the library has nothing to do with the version of the format (`qoc::format_version`), which stays 1.
 
-| Part | Code | Program | Photos | Music (WAV) | Raw video | Folder |
-|---|---|---|---|---|---|---|
-| First bytes of blocks, lengths | 31% | 22% | 5% | 5% | 19% | 22% |
-| Distances | 57% | 27% | 0% | 33% | 7% | 28% |
-| Differences (DIFF) | 0% | 0% | 61% | 16% | 58% | 1% |
-| New bytes (DATA) | 12% | 50% | 34% | 46% | 16% | 49% |
+## Changelog
+
+The changes of every version are in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-QOC is free to use, change and share, also in commercial projects, under the [BSD 3-Clause License with Attribution Requirement](LICENSE). In short:
+QOC is released under the [BSD 3-Clause License with Attribution Requirement](LICENSE): free to use, change and share, also in
+commercial projects. In short:
 
 - keep the copyright notice and the license text in the source code, and add them to the documentation of a program that uses QOC;
 - say that the original was created by Patryk Antosik (MAIPA01) if you share a changed version or mention QOC in advertising;
 - the unchanged code may not be sold on its own, only as a part of a larger project.
 
-The license text decides, not this summary. Encryption uses [Monocypher](https://monocypher.org), which has its own license (BSD 2-Clause or CC0).
+The license text decides, not this summary. Parts of other projects are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Acknowledgments
+
+- [QOI](https://qoiformat.org) and [QOA](https://qoaformat.org) by Dominic Szablewski: the idea that a format can be simple and
+  still good
+- [Monocypher](https://monocypher.org) by Loup Vaillant: encryption
+- [mstd](https://github.com/MAIPA01/mstd) and [{fmt}](https://github.com/fmtlib/fmt)
