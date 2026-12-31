@@ -69,6 +69,7 @@ The program reads, packs and writes the data in blocks of 256 MB, so files and f
 | `src/include/qoc/qoc_crypt.hpp` | encryption with a password |
 | `src/include/qoc/huffman.hpp` | making bytes shorter with Huffman codes, with a detailed description |
 | `src/include/qoc/bytes.hpp` | reading and writing numbers, checksum |
+| `src/include/qoc/qoc.h`, `src/src/qoc_c.cpp` | functions for C and other languages |
 | `src/src/main.cpp` | the `qoc` program |
 | `tests/test.cpp` | tests; `qoc_test 30000` makes more random attempts |
 | `tests/format-1.qoc` | a file that every future version has to read |
@@ -98,6 +99,28 @@ The key is derived from the password with Argon2id (256 MiB of memory, 3 passes)
     auto unpacked = qoc::decode(packed);   // std::expected: the data or a description of the error
 
 For unpacking alone, `qoc/qoc.hpp` is enough. In CMake: `target_link_libraries(program PRIVATE qoc::qoc)`.
+
+### From C and other languages
+
+`qoc/qoc.h` has functions for C99. They only call the C++ code, which is built as a shared library: `qoc_c.dll`, `libqoc_c.so` or `libqoc_c.dylib`. The program that uses it needs no C++, so it also suits Python, C#, Rust and older compilers.
+
+```c
+#include <qoc/qoc.h>
+
+qoc_archive* archive = qoc_open("assets.qoc", NULL);  /* NULL: no password */
+if (!archive) { puts(qoc_error()); return 1; }
+
+qoc_entry cat;
+size_t index = qoc_find(archive, "assets/cat.png");
+if (qoc_get(archive, index, &cat)) {
+    void* data = malloc(cat.size);
+    if (qoc_read(archive, index, 0, data, cat.size, 1)) use(data, cat.size);
+    free(data);
+}
+qoc_close(archive);
+```
+
+There are also `qoc_encode` and `qoc_decode` for data in memory and `qoc_extract` for whole folders. To pack a folder, use the `qoc` program. In CMake: `target_link_libraries(program PRIVATE qoc::c)`.
 
 ## How our encoder works
 
