@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <new>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -30,6 +31,10 @@ namespace {
 	consteval bool same(const qoc::error_code cpp, const qoc_result_t c) { return static_cast<int>(cpp) == static_cast<int>(c); }
 
 	consteval bool same(const qoc::pack_mode cpp, const qoc_mode_t c) { return static_cast<int>(cpp) == static_cast<int>(c); }
+
+	consteval bool same(const qoc::existing_file cpp, const qoc_existing_t c) {
+		return static_cast<int>(cpp) == static_cast<int>(c);
+	}
 
 	static_assert(same(qoc::error_code::InvalidArgument, QOC_ERROR_INVALID_ARGUMENT));
 	static_assert(same(qoc::error_code::NotQoc, QOC_ERROR_NOT_QOC));
@@ -50,7 +55,12 @@ namespace {
 	static_assert(same(qoc::error_code::UnsafePath, QOC_ERROR_UNSAFE_PATH));
 	static_assert(same(qoc::error_code::NotFound, QOC_ERROR_NOT_FOUND));
 	static_assert(same(qoc::error_code::OutOfRange, QOC_ERROR_OUT_OF_RANGE));
+	static_assert(same(qoc::error_code::Cancelled, QOC_ERROR_CANCELLED));
 	static_assert(same(qoc::error_code::MaxNum, QOC_RESULT_MAX_NUM));
+	static_assert(same(qoc::existing_file::Fail, QOC_EXISTING_FAIL));
+	static_assert(same(qoc::existing_file::Skip, QOC_EXISTING_SKIP));
+	static_assert(same(qoc::existing_file::Overwrite, QOC_EXISTING_OVERWRITE));
+	static_assert(same(qoc::existing_file::MaxNum, QOC_EXISTING_MAX_NUM));
 	static_assert(same(qoc::pack_mode::Fast, QOC_MODE_FAST));
 	static_assert(same(qoc::pack_mode::High, QOC_MODE_HIGH));
 	static_assert(same(qoc::pack_mode::Max, QOC_MODE_MAX));
@@ -110,16 +120,45 @@ namespace {
 		return QOC_SUCCESS;
 	}
 
-	qoc::expected<qoc::pack_options> options_of(const qoc_options_t* const given) {
-		const auto wrong = [](const char* const about) {
-			return qoc::unexpected(qoc::error { qoc::error_code::InvalidArgument, about });
+	qoc::unexpected wrong(const char* const about) {
+		return qoc::unexpected(qoc::error { qoc::error_code::InvalidArgument, about });
+	}
+
+	bool all_zero(const std::span<const std::uint8_t> reserved) {
+		return std::ranges::all_of(reserved, [](const std::uint8_t value) { return value == 0; });
+	}
+
+	qoc::progress_function progress_of(const qoc_progress_t function, void* const user_data) {
+			if (function == nullptr) { return {}; }
+		return [function, user_data](const std::uint64_t done, const std::uint64_t total) {
+			return function(user_data, done, total) != QOC_FALSE;
 		};
+	}
+
+	qoc::expected<qoc::extract_options> options_of(const qoc_extract_options_t* const given) {
+		qoc::extract_options options;
+			if (given == nullptr) { return options; }
+			if (given->existing < QOC_EXISTING_MIN_NUM || given->existing > QOC_EXISTING_MAX_NUM) {
+				return wrong("there is no such choice for existing files");
+			}
+			if (!all_zero(given->reserved)) { return wrong("the reserved options have to be 0"); }
+			if (given->paths == nullptr && given->path_count > 0) { return wrong("paths must not be NULL"); }
+		options.paths.reserve(given->path_count);
+			for (std::size_t i = 0; i < given->path_count; ++i) {
+					if (given->paths[i] == nullptr) { return wrong("a path must not be NULL"); }
+				options.paths.emplace_back(given->paths[i]);
+			}
+		options.existing = static_cast<qoc::existing_file>(given->existing);
+		options.threads	 = given->threads;
+		options.progress = progress_of(given->progress, given->user_data);
+		return options;
+	}
+
+	qoc::expected<qoc::pack_options> options_of(const qoc_options_t* const given) {
 		qoc::pack_options options;
 			if (given == nullptr) { return options; }
 			if (given->mode < QOC_MODE_MIN_NUM || given->mode > QOC_MODE_MAX_NUM) { return wrong("there is no such mode"); }
-			if (std::ranges::any_of(given->reserved, [](const std::uint8_t value) { return value != 0; })) {
-				return wrong("the reserved options have to be 0");
-			}
+			if (!all_zero(given->reserved)) { return wrong("the reserved options have to be 0"); }
 			if (given->block > qoc::max_block) { return wrong("the block is too large"); }
 			if (given->chunk > qoc::max_chunk) { return wrong("the chunk is too large"); }
 		qoc::encode_settings& settings = options.settings;
@@ -139,7 +178,8 @@ namespace {
 			}
 		options.single		 = given->single != QOC_FALSE;
 		options.package_size = given->package_size;
-		options.password	 = text_of(given->password);
+			if (given->password != nullptr) { options.password = given->password; }
+		options.progress = progress_of(given->progress, given->user_data);
 		return options;
 	}
 } // namespace
@@ -148,10 +188,20 @@ struct qoc_archive_t {
 	qoc::archive archive;
 };
 
+struct qoc_reader_t {
+	qoc::archive_reader reader;
+};
+
 namespace {
 	qoc_result_t give_archive(qoc::expected<qoc::archive> archive, qoc_archive_t** const out_archive) {
 			if (!archive) { return report(archive.error()); }
 		*out_archive = new qoc_archive_t { std::move(*archive) }; // NOLINT(cppcoreguidelines-owning-memory)
+		return QOC_SUCCESS;
+	}
+
+	qoc_result_t give_stats(const qoc::expected<qoc::extract_result>& done, qoc_extract_stats_t* const out_stats) {
+			if (!done) { return report(done.error()); }
+			if (out_stats != nullptr) { *out_stats = { done->files, done->skipped }; }
 		return QOC_SUCCESS;
 	}
 
@@ -187,6 +237,7 @@ extern "C" {
 			case QOC_ERROR_UNSAFE_PATH:		 return "QOC_ERROR_UNSAFE_PATH";
 			case QOC_ERROR_NOT_FOUND:		 return "QOC_ERROR_NOT_FOUND";
 			case QOC_ERROR_OUT_OF_RANGE:	 return "QOC_ERROR_OUT_OF_RANGE";
+			case QOC_ERROR_CANCELLED:		 return "QOC_ERROR_CANCELLED";
 			}
 		return "UNKNOWN";
 	}
@@ -219,6 +270,15 @@ extern "C" {
 			case QOC_FILTER_X86:   return "QOC_FILTER_X86";
 			case QOC_FILTER_ARM64: return "QOC_FILTER_ARM64";
 			case QOC_FILTER_DELTA: return "QOC_FILTER_DELTA";
+			}
+		return "UNKNOWN";
+	}
+
+	const char* qoc_existing_to_string(const qoc_existing_t existing) {
+			switch (existing) {
+			case QOC_EXISTING_FAIL:		 return "QOC_EXISTING_FAIL";
+			case QOC_EXISTING_SKIP:		 return "QOC_EXISTING_SKIP";
+			case QOC_EXISTING_OVERWRITE: return "QOC_EXISTING_OVERWRITE";
 			}
 		return "UNKNOWN";
 	}
@@ -257,13 +317,7 @@ extern "C" {
 			if (packed == nullptr) { return missing("packed"); }
 			if (out_data == nullptr) { return missing("out_data"); }
 			if (out_size == nullptr) { return missing("out_size"); }
-		const qoc::expected<qoc::archive> archive = qoc::archive::open(view_of(packed, packed_size), text_of(password), threads);
-			if (!archive) { return report(archive.error()); }
-			if (archive->is_folder()) {
-				return report({ qoc::error_code::InvalidArgument,
-					"this is a packed folder, open it with qoc_archive_open_memory" });
-			}
-		const qoc::expected<qoc::buffer> data = archive->read(archive->entries().front(), threads);
+		const qoc::expected<qoc::buffer> data = qoc::unpack(view_of(packed, packed_size), text_of(password), threads);
 			if (!data) { return report(data.error()); }
 		return copy_out(*data, out_data, out_size);
 		});
@@ -277,9 +331,9 @@ extern "C" {
 		return guarded([&] {
 			if (path == nullptr) { return missing("path"); }
 			if (out_locked == nullptr) { return missing("out_locked"); }
-		const qoc::expected<bool> locked = qoc::archive::is_locked(qoc::to_path(path));
-			if (!locked) { return report(locked.error()); }
-		*out_locked = *locked ? QOC_TRUE : QOC_FALSE;
+		const qoc::expected<qoc::lock_state> state = qoc::archive::get_lock_state(qoc::to_path(path));
+			if (!state) { return report(state.error()); }
+		*out_locked = *state == qoc::lock_state::Locked ? QOC_TRUE : QOC_FALSE;
 		return QOC_SUCCESS;
 		});
 	}
@@ -288,25 +342,28 @@ extern "C" {
 		return guarded([&] {
 			if (packed == nullptr) { return missing("packed"); }
 			if (out_locked == nullptr) { return missing("out_locked"); }
-		*out_locked = qoc::archive::is_locked(view_of(packed, packed_size)) ? QOC_TRUE : QOC_FALSE;
+		const qoc::expected<qoc::lock_state> state = qoc::archive::get_lock_state(view_of(packed, packed_size));
+			if (!state) { return report(state.error()); }
+		*out_locked = *state == qoc::lock_state::Locked ? QOC_TRUE : QOC_FALSE;
 		return QOC_SUCCESS;
 		});
 	}
 
-	qoc_result_t qoc_archive_open(const char* const path, const char* const password, qoc_archive_t** const out_archive) {
+	qoc_result_t qoc_archive_open(const char* const path, const char* const password, const uint32_t threads,
+	  qoc_archive_t** const out_archive) {
 		return guarded([&] {
 			if (path == nullptr) { return missing("path"); }
 			if (out_archive == nullptr) { return missing("out_archive"); }
-		return give_archive(qoc::archive::open(qoc::to_path(path), text_of(password)), out_archive);
+		return give_archive(qoc::archive::open(qoc::to_path(path), text_of(password), threads), out_archive);
 		});
 	}
 
 	qoc_result_t qoc_archive_open_memory(const void* const packed, const size_t packed_size, const char* const password,
-	  qoc_archive_t** const out_archive) {
+	  const uint32_t threads, qoc_archive_t** const out_archive) {
 		return guarded([&] {
 			if (packed == nullptr) { return missing("packed"); }
 			if (out_archive == nullptr) { return missing("out_archive"); }
-		return give_archive(qoc::archive::open(view_of(packed, packed_size), text_of(password)), out_archive);
+		return give_archive(qoc::archive::open(view_of(packed, packed_size), text_of(password), threads), out_archive);
 		});
 	}
 
@@ -363,22 +420,65 @@ extern "C" {
 		});
 	}
 
-	qoc_result_t qoc_archive_extract(const qoc_archive_t* const archive, const char* const target, const char* const* const paths,
-	  const size_t count, const uint32_t threads, size_t* const out_files) {
+	qoc_result_t qoc_archive_extract(const qoc_archive_t* const archive, const char* const target,
+	  const qoc_extract_options_t* const options, qoc_extract_stats_t* const out_stats) {
 		return guarded([&] {
 			if (archive == nullptr) { return missing("archive"); }
 			if (target == nullptr) { return missing("target"); }
-			if (paths == nullptr && count > 0) { return missing("paths"); }
-		std::vector<std::string> wanted;
-		wanted.reserve(count);
-			for (std::size_t i = 0; i < count; ++i) {
-					if (paths[i] == nullptr) { return missing("a path"); }
-				wanted.emplace_back(paths[i]);
-			}
-		const qoc::expected<std::size_t> files = archive->archive.extract(qoc::to_path(target), wanted, threads);
-			if (!files) { return report(files.error()); }
-			if (out_files != nullptr) { *out_files = *files; }
+		const qoc::expected<qoc::extract_options> given = options_of(options);
+			if (!given) { return report(given.error()); }
+		return give_stats(archive->archive.extract(qoc::to_path(target), *given), out_stats);
+		});
+	}
+
+	qoc_result_t qoc_unpack(const char* const input, const char* const output, const char* const password,
+	  const qoc_extract_options_t* const options, qoc_extract_stats_t* const out_stats) {
+		return guarded([&] {
+			if (input == nullptr) { return missing("input"); }
+			if (output == nullptr) { return missing("output"); }
+		const qoc::expected<qoc::extract_options> given = options_of(options);
+			if (!given) { return report(given.error()); }
+		return give_stats(qoc::unpack(qoc::to_path(input), qoc::to_path(output), *given, text_of(password)), out_stats);
+		});
+	}
+
+	qoc_result_t qoc_reader_open(const qoc_archive_t* const archive, const size_t index, const uint32_t threads,
+	  qoc_reader_t** const out_reader) {
+		return guarded([&] {
+			if (archive == nullptr) { return missing("archive"); }
+			if (out_reader == nullptr) { return missing("out_reader"); }
+		const qoc::archive_entry* const entry = entry_at(*archive, index);
+			if (entry == nullptr) { return report({ qoc::error_code::OutOfRange, "there is no entry with this number" }); }
+		qoc::expected<qoc::archive_reader> reader = archive->archive.reader(*entry, threads);
+			if (!reader) { return report(reader.error()); }
+		*out_reader = new qoc_reader_t { std::move(*reader) }; // NOLINT(cppcoreguidelines-owning-memory)
 		return QOC_SUCCESS;
 		});
 	}
+
+	qoc_result_t qoc_reader_read(qoc_reader_t* const reader, void* const out_data, const size_t size, size_t* const out_size) {
+		return guarded([&] {
+			if (reader == nullptr) { return missing("reader"); }
+			if (out_data == nullptr && size > 0) { return missing("out_data"); }
+			if (out_size == nullptr) { return missing("out_size"); }
+		const qoc::expected<std::size_t> count = reader->reader.read({ static_cast<qoc::byte_t*>(out_data), size });
+			if (!count) { return report(count.error()); }
+		*out_size = *count;
+		return QOC_SUCCESS;
+		});
+	}
+
+	qoc_result_t qoc_reader_seek(qoc_reader_t* const reader, const uint64_t position) {
+		return guarded([&] {
+			if (reader == nullptr) { return missing("reader"); }
+		const qoc::expected<void> done = reader->reader.seek(position);
+		return done ? QOC_SUCCESS : report(done.error());
+		});
+	}
+
+	uint64_t qoc_reader_position(const qoc_reader_t* const reader) { return reader == nullptr ? 0 : reader->reader.position(); }
+
+	uint64_t qoc_reader_size(const qoc_reader_t* const reader) { return reader == nullptr ? 0 : reader->reader.size(); }
+
+	void qoc_reader_close(qoc_reader_t* const reader) { delete reader; } // NOLINT(cppcoreguidelines-owning-memory)
 } // extern "C"

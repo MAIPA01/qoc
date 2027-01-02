@@ -44,30 +44,31 @@ extern "C" {
 
 	/** @brief Result of a function. The numbers never change. From 3 on they are the same as qoc::error_code in C++. */
 	typedef enum qoc_result_t _QOC_ENUM_TYPE(int32_t) {
-		QOC_SUCCESS				   = 0,			  /**< everything went well */
-		QOC_ERROR_OUT_OF_MEMORY	   = 1,			  /**< not enough memory */
-		QOC_ERROR_OTHER			   = 2,			  /**< another error of the system, the message tells which */
-		QOC_ERROR_INVALID_ARGUMENT = 3,			  /**< NULL where it is not allowed, or an option outside its limits */
-		QOC_ERROR_NOT_QOC		   = 4,			  /**< the data does not start like a QOC file */
-		QOC_ERROR_UNKNOWN_VERSION  = 5,			  /**< a kind of file this version does not know */
-		QOC_ERROR_DAMAGED		   = 6,			  /**< the content makes no sense, or its checksum does not match */
-		QOC_ERROR_CUT_OFF		   = 7,			  /**< the end of the file is missing */
-		QOC_ERROR_MISSING_PACKAGE  = 8,			  /**< the file is cut off, or one of its packages is missing */
-		QOC_ERROR_NEEDS_PASSWORD   = 9,			  /**< the file is encrypted and no password was given */
-		QOC_ERROR_WRONG_PASSWORD   = 10,		  /**< the password is wrong, or the encrypted file was changed */
-		QOC_ERROR_NO_ENCRYPTION	   = 11,		  /**< the library was built without encryption */
-		QOC_ERROR_NO_RANDOM		   = 12,		  /**< the system gave no random bytes, so it is not possible to encrypt safely */
-		QOC_ERROR_CANNOT_OPEN	   = 13,		  /**< a file or folder cannot be opened */
-		QOC_ERROR_CANNOT_READ	   = 14,		  /**< a file or folder cannot be read */
-		QOC_ERROR_CANNOT_WRITE	   = 15,		  /**< a file or folder cannot be written */
-		QOC_ERROR_FILE_CHANGED	   = 16,		  /**< a file changed while it was being packed */
-		QOC_ERROR_ALREADY_EXISTS   = 17,		  /**< a file of this name exists and will not be overwritten */
-		QOC_ERROR_PATH_TOO_LONG	   = 18,		  /**< a path in the packed folder has more than 65000 bytes */
-		QOC_ERROR_UNSAFE_PATH	   = 19,		  /**< a path in the archive leads outside the chosen folder */
-		QOC_ERROR_NOT_FOUND		   = 20,		  /**< there is no such file in the archive */
-		QOC_ERROR_OUT_OF_RANGE	   = 21,		  /**< a place outside the data */
-		QOC_RESULT_MIN_NUM		   = QOC_SUCCESS, /**< the lowest value */
-		QOC_RESULT_MAX_NUM		   = QOC_ERROR_OUT_OF_RANGE, /**< the highest value */
+		QOC_SUCCESS				   = 0,	 /**< everything went well */
+		QOC_ERROR_OUT_OF_MEMORY	   = 1,	 /**< not enough memory */
+		QOC_ERROR_OTHER			   = 2,	 /**< another error of the system, the message tells which */
+		QOC_ERROR_INVALID_ARGUMENT = 3,	 /**< NULL where it is not allowed, or an option outside its limits */
+		QOC_ERROR_NOT_QOC		   = 4,	 /**< the data does not start like a QOC file */
+		QOC_ERROR_UNKNOWN_VERSION  = 5,	 /**< a kind of file this version does not know */
+		QOC_ERROR_DAMAGED		   = 6,	 /**< the content makes no sense, or its checksum does not match */
+		QOC_ERROR_CUT_OFF		   = 7,	 /**< the end of the file is missing */
+		QOC_ERROR_MISSING_PACKAGE  = 8,	 /**< the file is cut off, or one of its packages is missing */
+		QOC_ERROR_NEEDS_PASSWORD   = 9,	 /**< the file is encrypted and no password was given */
+		QOC_ERROR_WRONG_PASSWORD   = 10, /**< the password is wrong, or the encrypted file was changed */
+		QOC_ERROR_NO_ENCRYPTION	   = 11, /**< the library was built without encryption */
+		QOC_ERROR_NO_RANDOM		   = 12, /**< the system gave no random bytes, so it is not possible to encrypt safely */
+		QOC_ERROR_CANNOT_OPEN	   = 13, /**< a file or folder cannot be opened */
+		QOC_ERROR_CANNOT_READ	   = 14, /**< a file or folder cannot be read */
+		QOC_ERROR_CANNOT_WRITE	   = 15, /**< a file or folder cannot be written */
+		QOC_ERROR_FILE_CHANGED	   = 16, /**< a file changed while it was being packed */
+		QOC_ERROR_ALREADY_EXISTS   = 17, /**< a file of this name exists, or two files of the archive have one name here */
+		QOC_ERROR_PATH_TOO_LONG	   = 18, /**< a path in the packed folder has more than 65000 bytes */
+		QOC_ERROR_UNSAFE_PATH	   = 19, /**< a path in the archive leads outside the chosen folder */
+		QOC_ERROR_NOT_FOUND		   = 20, /**< there is no such file in the archive */
+		QOC_ERROR_OUT_OF_RANGE	   = 21, /**< a place outside the data */
+		QOC_ERROR_CANCELLED		   = 22, /**< the function that follows the progress asked to stop */
+		QOC_RESULT_MIN_NUM		   = QOC_SUCCESS,		  /**< the lowest value */
+		QOC_RESULT_MAX_NUM		   = QOC_ERROR_CANCELLED, /**< the highest value */
 	} qoc_result_t;
 
 	_QOC_STATIC_ASSERT(sizeof(qoc_result_t) == 4, qoc_result_has_4_bytes);
@@ -86,6 +87,19 @@ extern "C" {
 #pragma region VERSION
 	/** @brief QOC_VERSION_INT of the compiled library: a program can check whether a shared library fits its header. */
 	QOC_NODISCARD QOC_API int32_t qoc_get_version(void);
+#pragma endregion
+
+#pragma region PROGRESS
+	/**
+	 * @brief A function that follows long work and may stop it.
+	 * @details Only the thread that called the library calls it. It should be quick, because it may be called thousands of times,
+	 * and it must not throw C++ exceptions or jump out with longjmp.
+	 * @param user_data The pointer from the options.
+	 * @param done How many bytes are done.
+	 * @param total All bytes. If everything goes well, the last call has done == total.
+	 * @return QOC_TRUE to go on, QOC_FALSE to stop: the work ends with QOC_ERROR_CANCELLED.
+	 */
+	typedef qoc_bool_t (*qoc_progress_t)(void* user_data, uint64_t done, uint64_t total);
 #pragma endregion
 
 #pragma region PACKING
@@ -130,8 +144,12 @@ extern "C" {
 		qoc_mode_t mode;
 		/** @brief How many threads to use, 0 = as many as the processor has. The result does not depend on it. */
 		uint32_t threads;
-		/** @brief The password, NULL or empty = do not encrypt. */
+		/** @brief The password, NULL = do not encrypt. An empty one is an error. */
 		const char* password;
+		/** @brief Follows the work and may stop it, may be NULL. If it stops, no result appears. */
+		qoc_progress_t progress;
+		/** @brief Any pointer for `progress`. */
+		void* user_data;
 		/** @brief Cut the result into packages of at most this size: a.qoc, a.001.qoc, ...; at least 1024, 0 = one file. */
 		uint64_t package_size;
 		/** @brief How much data to pack together, 1 MB to 256 MB (default). A smaller block needs less memory. */
@@ -165,7 +183,8 @@ extern "C" {
 	/**
 	 * @brief Packs a file or a whole folder on the disk. The data may be larger than memory.
 	 * @param input The file or folder.
-	 * @param output The packed file. An existing one is overwritten. If packing fails, no unfinished file is left behind.
+	 * @param output The packed file. An existing one is replaced, but only when the new one is ready: until then the data goes to
+	 * `output`.unfinished, which disappears if packing fails.
 	 * @param options Options of packing, NULL = the default ones.
 	 * @param out_stats Sizes and other numbers, may be NULL.
 	 */
@@ -223,27 +242,30 @@ extern "C" {
 		qoc_bool_t is_program;
 	} qoc_entry_t;
 
-	/** @brief Is a password needed to open this file on the disk? */
+	/** @brief Is a password needed to open this file on the disk? QOC_ERROR_NOT_QOC if it is another kind of file. */
 	QOC_NODISCARD QOC_API qoc_result_t qoc_is_locked(const char* path, qoc_bool_t* out_locked);
-	/** @brief Is a password needed to open this data? */
+	/** @brief Is a password needed to open this data? QOC_ERROR_NOT_QOC if it is another kind of data. */
 	QOC_NODISCARD QOC_API qoc_result_t qoc_is_locked_memory(const void* packed, size_t packed_size, qoc_bool_t* out_locked);
 
 	/**
 	 * @brief Opens a packed file on the disk, also one split into packages. The contents stay on the disk until they are needed.
 	 * @param path The packed file.
 	 * @param password The password, NULL if there is none.
+	 * @param threads How many threads to use for opening, 0 = as many as the processor has.
 	 * @param out_archive The archive. Close it with qoc_archive_close().
 	 */
-	QOC_NODISCARD QOC_API qoc_result_t qoc_archive_open(const char* path, const char* password, qoc_archive_t** out_archive);
+	QOC_NODISCARD QOC_API qoc_result_t qoc_archive_open(const char* path, const char* password, uint32_t threads,
+	  qoc_archive_t** out_archive);
 	/**
 	 * @brief Opens a packed file in memory.
 	 * @param packed The packed data. It is not copied, so it has to stay valid until qoc_archive_close().
 	 * @param packed_size Size of the packed data in bytes.
 	 * @param password The password, NULL if there is none.
+	 * @param threads How many threads to use for opening, 0 = as many as the processor has.
 	 * @param out_archive The archive. Close it with qoc_archive_close().
 	 */
 	QOC_NODISCARD QOC_API qoc_result_t qoc_archive_open_memory(const void* packed, size_t packed_size, const char* password,
-	  qoc_archive_t** out_archive);
+	  uint32_t threads, qoc_archive_t** out_archive);
 	/** @brief Closes an archive. NULL is fine. */
 	QOC_API void qoc_archive_close(qoc_archive_t* archive);
 
@@ -273,7 +295,7 @@ extern "C" {
 	QOC_NODISCARD QOC_API qoc_result_t qoc_archive_find(const qoc_archive_t* archive, const char* path, size_t* out_index);
 
 	/**
-	 * @brief Unpacks a part of a file to memory.
+	 * @brief Unpacks a part of a file to memory. To read a file piece by piece use qoc_reader_open(), which is much faster.
 	 * @param archive The archive.
 	 * @param index Number of the entry.
 	 * @param offset The first byte of the file to unpack.
@@ -284,18 +306,102 @@ extern "C" {
 	QOC_NODISCARD QOC_API qoc_result_t qoc_archive_read(const qoc_archive_t* archive, size_t index, uint64_t offset,
 	  void* out_data, size_t size, uint32_t threads);
 
+	/** @brief What to do when a file that should be unpacked already exists. */
+	typedef enum qoc_existing_t _QOC_ENUM_TYPE(int32_t) {
+		QOC_EXISTING_FAIL	   = 0,						 /**< QOC_ERROR_ALREADY_EXISTS, and nothing is written */
+		QOC_EXISTING_SKIP	   = 1,						 /**< the file stays as it is, and the others are unpacked */
+		QOC_EXISTING_OVERWRITE = 2,						 /**< the file is replaced; a folder in its place is still an error */
+		QOC_EXISTING_MIN_NUM   = QOC_EXISTING_FAIL,		 /**< the lowest value */
+		QOC_EXISTING_MAX_NUM   = QOC_EXISTING_OVERWRITE, /**< the highest value */
+	} qoc_existing_t;
+
+	_QOC_STATIC_ASSERT(sizeof(qoc_existing_t) == 4, qoc_existing_has_4_bytes);
+
+	/** @brief Name of the choice, for example "QOC_EXISTING_SKIP"; "UNKNOWN" for a value that is not defined. */
+	QOC_NODISCARD QOC_API const char* qoc_existing_to_string(qoc_existing_t existing);
+
+	/** @brief Options of unpacking to the disk. Zero always means the default: unpack everything and never overwrite. */
+	typedef struct qoc_extract_options_t {
+		/** @brief Only for a packed folder: paths of files or subfolders to unpack, NULL when path_count is 0. */
+		const char* const* paths;
+		/** @brief Number of paths, 0 = everything. */
+		size_t path_count;
+		/** @brief Follows the work and may stop it, may be NULL. Files unpacked so far stay, but none without its end. */
+		qoc_progress_t progress;
+		/** @brief Any pointer for `progress`. */
+		void* user_data;
+		/** @brief What to do when a file already exists. */
+		qoc_existing_t existing;
+		/** @brief How many threads to use, 0 = as many as the processor has. */
+		uint32_t threads;
+		/** @brief For the future, has to be 0. */
+		uint8_t reserved[24];
+	} qoc_extract_options_t;
+
+	/** @brief What unpacking to the disk did. */
+	typedef struct qoc_extract_stats_t {
+		/** @brief Number of unpacked files. */
+		uint64_t files;
+		/** @brief Number of files left as they were, because they already existed (QOC_EXISTING_SKIP). */
+		uint64_t skipped;
+	} qoc_extract_stats_t;
+
 	/**
 	 * @brief Unpacks to the disk.
 	 * @param archive The archive.
-	 * @param target For a packed folder: the folder to unpack to, where nothing is overwritten. For one file: the name of the
-	 * new file, an existing one is overwritten.
-	 * @param paths Only for a folder: paths of files or subfolders to unpack, NULL when count is 0.
-	 * @param count Number of paths, 0 = everything.
-	 * @param threads How many threads to use, 0 = as many as the processor has.
-	 * @param out_files Number of unpacked files, may be NULL.
+	 * @param target For a packed folder: the folder to unpack to. For one file: the name of the new file.
+	 * @param options What to unpack, and what to do with files that already exist, NULL = the default ones.
+	 * @param out_stats Numbers of files, may be NULL.
 	 */
 	QOC_NODISCARD QOC_API qoc_result_t qoc_archive_extract(const qoc_archive_t* archive, const char* target,
-	  const char* const* paths, size_t count, uint32_t threads, size_t* out_files);
+	  const qoc_extract_options_t* options, qoc_extract_stats_t* out_stats);
+
+	/**
+	 * @brief Unpacks a file or folder packed by qoc_pack(): qoc_archive_open() and qoc_archive_extract() together.
+	 * @param input The packed file.
+	 * @param output For a packed folder: the folder to unpack to. For one file: the name of the new file.
+	 * @param password The password, NULL if there is none.
+	 * @param options What to unpack, and what to do with files that already exist, NULL = the default ones.
+	 * @param out_stats Numbers of files, may be NULL.
+	 */
+	QOC_NODISCARD QOC_API qoc_result_t qoc_unpack(const char* input, const char* output, const char* password,
+	  const qoc_extract_options_t* options, qoc_extract_stats_t* out_stats);
+#pragma endregion
+
+#pragma region READER
+	/**
+	 * @brief Reads one file of an archive from its beginning to its end, piece by piece.
+	 * @details A piece costs only as much as copying it, while qoc_archive_read() unpacks each time everything that this piece
+	 * depends on. The reader keeps in memory the part of the data it is in: usually 16 MB, and up to the size of a block in the
+	 * other modes than fast. One reader is for one thread at a time, but many readers of one archive may work at once.
+	 */
+	typedef struct qoc_reader_t qoc_reader_t;
+
+	/**
+	 * @brief Opens a file for reading piece by piece, for example one larger than memory or music to play.
+	 * @param archive The archive. It may be closed before the reader, but data given to qoc_archive_open_memory() has to stay.
+	 * @param index Number of the entry.
+	 * @param threads How many threads to use, 0 = as many as the processor has.
+	 * @param out_reader The reader. Close it with qoc_reader_close().
+	 */
+	QOC_NODISCARD QOC_API qoc_result_t qoc_reader_open(const qoc_archive_t* archive, size_t index, uint32_t threads,
+	  qoc_reader_t** out_reader);
+	/**
+	 * @brief Reads the next bytes.
+	 * @param reader The reader.
+	 * @param out_data Where to put the bytes. It is filled whole, unless the file ends earlier. After an error it may hold anything.
+	 * @param size How many bytes to read.
+	 * @param out_size The number of bytes read, 0 at the end of the file.
+	 */
+	QOC_NODISCARD QOC_API qoc_result_t qoc_reader_read(qoc_reader_t* reader, void* out_data, size_t size, size_t* out_size);
+	/** @brief Moves to another place, at most qoc_reader_size(). Going far away unpacks another part of the data. */
+	QOC_NODISCARD QOC_API qoc_result_t qoc_reader_seek(qoc_reader_t* reader, uint64_t position);
+	/** @brief The place of the next byte to read. 0 for NULL. */
+	QOC_NODISCARD QOC_API uint64_t qoc_reader_position(const qoc_reader_t* reader);
+	/** @brief Size of the whole file. 0 for NULL. */
+	QOC_NODISCARD QOC_API uint64_t qoc_reader_size(const qoc_reader_t* reader);
+	/** @brief Closes a reader. NULL is fine. */
+	QOC_API void qoc_reader_close(qoc_reader_t* reader);
 #pragma endregion
 
 #ifdef __cplusplus
