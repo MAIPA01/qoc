@@ -9,6 +9,9 @@ which checks its output (the comment at the top of the file).
 ## C++: single files for a game
 @include cpp/one_file/main.cpp
 
+## C++: a large file: progress, stopping, reading piece by piece
+@include cpp/large_file/main.cpp
+
 ## C++: data in memory
 @include cpp/memory/main.cpp
 

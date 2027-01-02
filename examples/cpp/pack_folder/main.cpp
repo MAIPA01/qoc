@@ -38,11 +38,11 @@ int main() {
 				else { std::cout << entry.path << ", " << entry.size << " bytes\n"; }
 		}
 
-	const auto files = archive->extract(base / "where", { "assets/map.txt" }); // without the list: everything
+	const auto files = archive->extract(base / "where", { .paths = { "assets/map.txt" } }); // without the list: everything
 		if (!files) {
 			std::cerr << files.error().message() << '\n';
 			return 1;
 		}
-	std::cout << "extracted " << *files << " file\n";
+	std::cout << "extracted " << files->files << " file\n";
 	return 0;
 }

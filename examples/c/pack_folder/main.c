@@ -19,7 +19,7 @@ int main(void) {
 		if (qoc_pack(QOC_EXAMPLE_DIR, PACKED_NAME, &options, NULL) != QOC_SUCCESS) { return fail(); }
 
 	qoc_archive_t* archive = NULL;
-		if (qoc_archive_open(PACKED_NAME, NULL, &archive) != QOC_SUCCESS) { return fail(); }
+		if (qoc_archive_open(PACKED_NAME, NULL, 0, &archive) != QOC_SUCCESS) { return fail(); }
 
 	size_t i = 0;
 		for (i = 0; i < qoc_archive_count(archive); ++i) {

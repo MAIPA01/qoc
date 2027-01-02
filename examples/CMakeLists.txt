@@ -1,6 +1,6 @@
 # every example is a program qoc-example-<language>-<name> (examples/<language>/<name>/main.<language>) and a ctest test (label
 # examples): the output has to contain the lines listed after "Output:" in the comment at the top of the file
-set(QOC_EXAMPLES cpp/pack_folder cpp/one_file cpp/memory cpp/errors)
+set(QOC_EXAMPLES cpp/pack_folder cpp/one_file cpp/large_file cpp/memory cpp/errors)
 if(TARGET qoc::qoc_c)
 	list(APPEND QOC_EXAMPLES c/pack_folder c/memory)
 endif()

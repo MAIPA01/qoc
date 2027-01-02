@@ -192,13 +192,17 @@ With `QOC_BUILD_MODULES` (or the component `modules`) link `qoc::modules` and wr
   programs. qoc never looks at names or headers of files.
 - **Folders** of any size, larger than memory too, with dates, and with marks of programs on Linux and macOS. The files are packed
   together, or with `single` each on its own, so that any of them can be read at once.
-- **Reading a part**: only the needed chunks are read from the disk and unpacked.
+- **Reading a part**: only the needed chunks are read from the disk and unpacked. A file larger than memory can be read piece by
+  piece (`archive::reader`).
+- **Progress**: your function follows packing and unpacking and may stop them.
 - **Packages**: a result cut into files of a chosen size.
 - **Passwords**: everything is encrypted, file names too ([details](#encryption-with-a-password)).
 - **Many threads**: packing and unpacking use all of them, and the result does not depend on their number. Many threads of your
   program may use one archive at once.
 - **Safe with files from strangers**: a damaged file is refused and never crashes the program, and nothing is unpacked outside the
-  chosen folder or over existing files. Fuzzers and sanitizers check it.
+  chosen folder. Fuzzers and sanitizers check it.
+- **Your files stay**: unpacking does not overwrite anything unless you ask for it, and an earlier archive is replaced only when the
+  new one is ready (until then it is called `name.unfinished`, so both need room on the disk).
 - **Errors are values**: `qoc::expected` in C++ and `qoc_result_t` in C, with a code for the program and a message for people. The
   library for C++ throws no exceptions of its own and works with `-fno-exceptions`.
 
@@ -219,6 +223,7 @@ Speed and sizes next to zstd, brotli, xz and RAR: [comparison](docs/pages/compar
     qoc compress   assets assets.qoc -m high --single   # for quick access to single files
     qoc compress   huge huge.qoc -m high --block 32M    # for a computer with little memory
     qoc decompress photos.qoc where -f photos/cat.png
+    qoc decompress photos.qoc where --keep        # only the files that are not there yet; --overwrite replaces them
 
 All options: `qoc --help`. Data is packed in blocks of 256 MB, so files may be larger than your memory. Packing 1.9 GB took 0.9 GB
 of memory in `high` on 2 threads, and unpacking took 0.45 GB or less. With `--block 32M` packing took 0.2 GB, and the result was
@@ -242,12 +247,17 @@ if (archive) {
 	if (const qoc::archive_entry* cat = archive->find("assets/cat.rgb")) {
 		const auto data = archive->read(*cat);  // qoc::expected<qoc::buffer>
 	}
-	const auto files = archive->extract("where", { "assets/music" }); // without the list: everything
+	// without paths: everything; normally an existing file is an error
+	const auto done = archive->extract("where", { .paths = { "assets/music" }, .existing = qoc::existing_file::Overwrite });
 }
 
-const auto packed = qoc::encode(data);        // data in memory
-const auto back = qoc::decode(*packed);
+const auto packed = qoc::pack(data, options); // data in memory
+const auto back = qoc::unpack(*packed, "secret");
 ```
+
+`qoc::encode` and `qoc::decode` are the same for data in memory without a password. `options.progress` and
+`extract_options::progress` follow the work and may stop it, and `archive->reader(entry)` reads a file piece by piece:
+[examples/cpp/large_file](examples/cpp/large_file/main.cpp).
 
 ### C
 
@@ -260,7 +270,7 @@ options.single = QOC_TRUE;
 if (qoc_pack("assets", "assets.qoc", &options, NULL) != QOC_SUCCESS) { puts(qoc_get_last_error_message()); }
 
 qoc_archive_t* archive = NULL;
-if (qoc_archive_open("assets.qoc", NULL, &archive) != QOC_SUCCESS) { puts(qoc_get_last_error_message()); }
+if (qoc_archive_open("assets.qoc", NULL, 0, &archive) != QOC_SUCCESS) { puts(qoc_get_last_error_message()); }
 size_t index = 0;
 char start[100];
 if (qoc_archive_find(archive, "assets/cat.rgb", &index) == QOC_SUCCESS
@@ -268,7 +278,8 @@ if (qoc_archive_find(archive, "assets/cat.rgb", &index) == QOC_SUCCESS
 qoc_archive_close(archive); /* NULL is fine */
 ```
 
-`qoc_pack_memory` and `qoc_unpack_memory` work on data in memory. The shared library also suits Python, C#, Rust and others:
+`qoc_pack_memory` and `qoc_unpack_memory` work on data in memory, `qoc_reader_open` reads a file piece by piece, and `progress` in
+the options follows the work. The shared library also suits Python, C#, Rust and others:
 [tests/c/abi_tests.py](tests/c/abi_tests.py) calls it from Python.
 
 More programs are in [examples](examples).
