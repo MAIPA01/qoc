@@ -74,7 +74,7 @@ TEST_F(folder, everything_comes_back) {
 	const qoc::buffer packed   = pack_folder(data_of(value_of(qd::scan_folder(in, take_all))), settings);
 	const qoc::archive archive = open(packed);
 	EXPECT_TRUE(archive.is_folder());
-	EXPECT_EQ(value_of(archive.extract(base / "all")), files.size());
+	EXPECT_EQ(value_of(archive.extract(base / "all")).files, files.size());
 		for (const auto& [name, content] : files) { EXPECT_EQ(read_file(base / "all" / source / qoc::to_path(name)), content); }
 	EXPECT_TRUE(fs::is_directory(base / "all" / source / "empty folder"));
 	EXPECT_EQ(time_of(base / "all" / source / "a.txt"), 1'000'000'000);
@@ -83,11 +83,11 @@ TEST_F(folder, everything_comes_back) {
 	EXPECT_FALSE(qd::is_program(base / "all" / source / "a.txt"));
 	EXPECT_ERROR(archive.extract(base / "all"), AlreadyExists);
 
-	EXPECT_EQ(value_of(archive.extract(base / "one", { "źródło/a/b.txt" })), 1u);
+	EXPECT_EQ(value_of(archive.extract(base / "one", { .paths = { "źródło/a/b.txt" } })).files, 1u);
 	EXPECT_EQ(read_file(base / "one" / source / "a" / "b.txt"), files[4].second);
-	EXPECT_EQ(value_of(archive.extract(base / "subfolder", { "źródło/a/" })), 3u);
-	EXPECT_ERROR(archive.extract(base / "none", { "źródło/missing" }), NotFound);
-	EXPECT_ERROR(archive.extract(base / "none", { "źródło/a.tx" }), NotFound);
+	EXPECT_EQ(value_of(archive.extract(base / "subfolder", { .paths = { "źródło/a/" } })).files, 3u);
+	EXPECT_ERROR(archive.extract(base / "none", { .paths = { "źródło/missing" } }), NotFound);
+	EXPECT_ERROR(archive.extract(base / "none", { .paths = { "źródło/a.tx" } }), NotFound);
 	EXPECT_FALSE(fs::exists(base / "none"));
 
 	// Nothing is written when a file of this name already exists, not even the other files.
@@ -100,11 +100,111 @@ TEST_F(folder, everything_comes_back) {
 	EXPECT_ERROR(archive.extract(base / "file"), CannotWrite);
 }
 
+// Every choice for files that already exist, with a file in several windows of data too.
+TEST_F(folder, existing_files_stay_or_are_replaced) {
+	const qoc::buffer packed   = pack_folder(data_of(value_of(qd::scan_folder(in, take_all))));
+	const qoc::archive archive = open(packed);
+	const fs::path target	   = base / "out" / source;
+	const auto prepare		   = [&] {
+		fs::remove_all(base / "out");
+		fs::create_directories(target / "a");
+		save_file(target / "ab.txt", bytes_of("mine"));
+		save_file(target / "a" / "b.txt", qoc::buffer(9000, 'm'));
+	};
+	prepare();
+	const qoc::extract_result kept = value_of(archive.extract(base / "out", { .existing = qoc::existing_file::Skip }));
+	EXPECT_TRUE(kept.files == files.size() - 2 && kept.skipped == 2);
+	EXPECT_EQ(read_file(target / "ab.txt"), bytes_of("mine"));
+	EXPECT_EQ(read_file(target / "a" / "b.txt"), qoc::buffer(9000, 'm'));
+	EXPECT_EQ(read_file(target / "a.txt"), files[0].second);
+
+	prepare();
+	const qoc::extract_result all = value_of(archive.extract(base / "out", { .existing = qoc::existing_file::Overwrite }));
+	EXPECT_TRUE(all.files == files.size() && all.skipped == 0);
+		for (const auto& [name, content] : files) { EXPECT_EQ(read_file(target / qoc::to_path(name)), content); }
+
+	// A folder in place of a file is never removed.
+	prepare();
+	fs::create_directories(target / "a.txt" / "precious");
+	EXPECT_ERROR(archive.extract(base / "out", { .existing = qoc::existing_file::Overwrite }), AlreadyExists);
+	EXPECT_EQ(read_file(target / "ab.txt"), bytes_of("mine"));
+	EXPECT_EQ(value_of(archive.extract(base / "out", { .existing = qoc::existing_file::Skip })).skipped, 3u);
+}
+
+// Replacing a link does not touch the file it leads to.
+TEST_F(folder, links_are_replaced_and_not_followed) {
+	const qoc::buffer packed = pack_folder(list_with("a.txt", "new"));
+	fs::create_directories(base / "out");
+	save_file(base / "outside", bytes_of("mine"));
+	std::error_code refused; // Windows needs a permission for links
+	fs::create_symlink(base / "outside", base / "out" / "a.txt", refused);
+		if (refused || !fs::is_symlink(base / "out" / "a.txt")) { GTEST_SKIP(); }
+	EXPECT_ERROR(open(packed).extract(base / "out"), AlreadyExists);
+	value_of(open(packed).extract(base / "out", { .existing = qoc::existing_file::Overwrite }));
+	EXPECT_EQ(read_file(base / "out" / "a.txt"), bytes_of("new"));
+	EXPECT_FALSE(fs::is_symlink(base / "out" / "a.txt"));
+	EXPECT_EQ(read_file(base / "outside"), bytes_of("mine"));
+}
+
+// Two files with one name (on Windows README and readme are such): one must not replace the other without a word.
+TEST_F(folder, two_files_with_one_name) {
+	qoc::buffer list;
+	const std::string_view path = "a.txt";
+	qd::put(list, 12 + 2 * (qd::entry_size + path.size()), 8);
+	qd::put(list, 2, 4);
+		for (int k = 0; k < 2; ++k) {
+			qd::put(list, 3, 8);
+			qd::put(list, 0, 8);
+			qd::put(list, 0, 1);
+			qd::put(list, path.size(), 2);
+			list.insert(list.end(), path.begin(), path.end());
+		}
+		for (const char* const content : { "one", "two" }) {
+			list.resize(static_cast<std::size_t>(qd::aligned(list.size())), 0);
+			list.insert(list.end(), content, content + 3);
+		}
+	const qoc::buffer packed = pack_folder(list);
+	EXPECT_ERROR(open(packed).extract(base / "out"), AlreadyExists);
+	EXPECT_EQ(read_file(base / "out" / "a.txt").size(), 3u);
+	save_file(base / "out" / "a.txt", bytes_of("mine"));
+	EXPECT_ERROR(open(packed).extract(base / "out", { .existing = qoc::existing_file::Overwrite }), AlreadyExists);
+	EXPECT_EQ(read_file(base / "out" / "a.txt"), bytes_of("mine"));
+}
+
+// A file that lies in several windows is either whole or not there.
+TEST_F(folder, stopping_leaves_no_file_without_its_end) {
+	qoc::encode_settings settings;
+	settings.chunk = 4096;
+	const std::string content(100'000, 'a');
+	const qoc::buffer packed = pack_folder(list_with("large", content), settings);
+	const qd::memory_source memory(packed);
+	const qd::disk_file file					  = value_of(qd::disk_file::open(memory));
+	const std::vector<qoc::archive_entry> entries = value_of(qd::read_list(file));
+	const auto extract							  = [&](const qoc::extract_options& options) {
+		return qd::extract(file, entries, base / "out", options, 10'000);
+	};
+	EXPECT_ERROR(extract({ .progress = [](const auto done, auto) { return done < 50'000; } }), Cancelled);
+	EXPECT_TRUE(fs::is_empty(base / "out"));
+	value_of(extract({}));
+	EXPECT_EQ(read_file(base / "out" / "large"), bytes_of(content));
+	save_file(base / "out" / "large", bytes_of("mine"));
+	EXPECT_ERROR(extract({}), AlreadyExists);
+	value_of(extract({ .existing = qoc::existing_file::Overwrite }));
+	EXPECT_EQ(read_file(base / "out" / "large"), bytes_of(content));
+
+	// The last window is damaged.
+	qoc::buffer damaged = packed;
+	damaged[damaged.size() - 3] ^= 1;
+	const qd::memory_source broken(damaged);
+	EXPECT_ERROR(qd::extract(value_of(qd::disk_file::open(broken)), entries, base / "bad", {}, 10'000), Damaged);
+	EXPECT_TRUE(fs::is_empty(base / "bad"));
+}
+
 TEST_F(folder, only_empty_files_and_folders) {
 	fs::create_directories(base / "empty" / "a");
 	save_file(base / "empty" / "a" / "none", {});
 	const qoc::buffer packed = pack_folder(data_of(value_of(qd::scan_folder(base / "empty", take_all))));
-	EXPECT_EQ(value_of(open(packed).extract(base / "out")), 1u);
+	EXPECT_EQ(value_of(open(packed).extract(base / "out")).files, 1u);
 	EXPECT_TRUE(fs::is_empty(base / "out" / "empty" / "a" / "none"));
 }
 
@@ -137,7 +237,12 @@ TEST_F(folder, files_packed_on_their_own) {
 						}
 				}
 			const fs::path target = base / to_string(mode);
-			EXPECT_EQ(value_of(archive.extract(target, { "źródło/a/b.txt", "źródło/a.txt" })), 2u); // two distant files
+			EXPECT_EQ(value_of(archive.extract(target,
+								 {
+									 .paths = { "źródło/a/b.txt", "źródło/a.txt" }
+			  }))
+						.files,
+			  2u); // two distant files
 			EXPECT_EQ(read_file(target / source / "a" / "b.txt"), files[4].second);
 		}
 }
@@ -168,7 +273,7 @@ TEST_F(folder, impossible_dates_are_ignored) {
 				 std::int64_t { -20'000'000'000 }, std::int64_t { 20'000'000'000 } }) {
 			const fs::path target	 = base / std::to_string(number++);
 			const qoc::buffer packed = pack_folder(list_with("a.txt", "ha", time));
-			EXPECT_EQ(value_of(open(packed).extract(target)), 1u);
+			EXPECT_EQ(value_of(open(packed).extract(target)).files, 1u);
 			EXPECT_EQ(read_file(target / "a.txt"), bytes_of("ha"));
 		}
 }

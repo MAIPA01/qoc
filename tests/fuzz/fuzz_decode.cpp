@@ -26,11 +26,19 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* const data, const std:
 
 	const auto unpacked = qoc::decode(file, 1);
 	require(!unpacked || unpacked->size() == promised);
+	const auto alone = qoc::unpack(file, {}, 1);
+	require(!alone || (unpacked && *alone == *unpacked));
 	const auto archive = qoc::archive::open(file, {}, 1);
 		if (!archive) { return 0; }
 		for (const qoc::archive_entry& entry : archive->entries()) {
 			const auto content = archive->read(entry, 2);
+			auto reader		   = archive->reader(entry, 1);
+			require(reader.has_value());
+			qoc::buffer pieces(static_cast<std::size_t>(entry.size));
+			const auto count = reader->read(pieces);
+			require(count.has_value() == content.has_value());
 				if (!unpacked || !content) { continue; }
+			require(*count == content->size() && pieces == *content);
 			require(std::ranges::equal(*content,
 			  qoc::data_view(*unpacked).subspan(static_cast<std::size_t>(entry.start), content->size())));
 		}

@@ -64,6 +64,8 @@ class Cli(unittest.TestCase):
         self.assertEqual(self.run_qoc('l', 'text.qoc'), 'one file, 40000 bytes after unpacking\n')
         self.assertEqual(self.run_qoc('d', 'text.qoc', 'back.txt'), '')
         self.assertTrue(filecmp.cmp(self.source / 'text.txt', self.base / 'back.txt', shallow=False))
+        self.fails('already exists', 'd', 'text.qoc', 'back.txt')
+        self.run_qoc('d', 'text.qoc', 'back.txt', '--overwrite')
         self.fails('overwrite its own source', 'c', 'back.txt', 'back.txt')
         self.fails('overwrite its own source', 'd', 'text.qoc', 'text.qoc')
         self.fails('no paths to choose from', 'd', 'text.qoc', 'other', '-f', 'a')
@@ -79,6 +81,13 @@ class Cli(unittest.TestCase):
         self.assertFalse((self.base / 'out' / 'żółw' / 'text.txt').exists())
         self.fails('not in the archive: other', 'd', 'a.qoc', 'out', '--file=other')
         self.fails('already exists', 'd', 'a.qoc', 'out')
+        goose = self.base / 'out' / 'żółw' / 'a' / 'gęś.bin'
+        goose.write_bytes(b'mine')
+        self.assertEqual(self.run_qoc('d', 'a.qoc', 'out', '--keep'), 'files that already existed: 1\nfiles extracted: 1\n')
+        self.assertEqual(goose.read_bytes(), b'mine')
+        self.assertEqual(self.run_qoc('d', 'a.qoc', 'out', '-o'), 'files extracted: 2\n')
+        self.assertTrue(equal(self.source, self.base / 'out' / 'żółw'))
+        self.fails('only one of these', 'd', 'a.qoc', 'out', '-o', '-k')
 
     @unittest.skipUnless(ENCRYPTION, 'built without encryption')
     def test_password(self):
@@ -115,7 +124,8 @@ class Cli(unittest.TestCase):
         self.fails('two names', 'c', 'a')
         self.fails('one archive', 'l', 'a', 'b')
         self.fails('only be set when packing', 'd', 'a.qoc', 'b', '-m', '1')
-        self.fails('only works when unpacking', 'l', 'a.qoc', '-f', 'a')
+        self.fails('only work when unpacking', 'l', 'a.qoc', '-f', 'a')
+        self.fails('only work when unpacking', 'c', 'a', 'b', '-o')
 
 
 if __name__ == '__main__':

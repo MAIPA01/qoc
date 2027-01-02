@@ -116,7 +116,7 @@ TEST_F(crypt, large_files_have_many_parts) {
 			const auto first  = locked.begin() + qd::encrypted_header_size,
 					   second = first + static_cast<std::ptrdiff_t>(qd::crypt_part + qd::seal_size);
 			std::swap_ranges(first, second, second);
-			EXPECT_ERROR(decrypt(locked, password, all), WrongPassword);
+			EXPECT_ERROR(decrypt(locked, password, all), Damaged); // the last part has shown that the password is right
 		}
 }
 

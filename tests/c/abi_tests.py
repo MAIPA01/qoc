@@ -7,8 +7,12 @@ import subprocess
 import sys
 
 
+Progress = ctypes.CFUNCTYPE(ctypes.c_uint8, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64)
+
+
 class Options(ctypes.Structure):
     _fields_ = [('mode', ctypes.c_int32), ('threads', ctypes.c_uint32), ('password', ctypes.c_char_p),
+                ('progress', Progress), ('user_data', ctypes.c_void_p),
                 ('package_size', ctypes.c_uint64), ('block', ctypes.c_uint64), ('chunk', ctypes.c_uint64),
                 ('unit', ctypes.c_uint32), ('filter', ctypes.c_int32), ('force_unit', ctypes.c_uint8),
                 ('single', ctypes.c_uint8), ('reserved', ctypes.c_uint8 * 30)]
@@ -36,6 +40,15 @@ def main():
         assert ctypes.string_at(back, size.value) == data
         qoc.qoc_free(back)
         qoc.qoc_free(packed)
+    calls = []
+
+    def follow(_, done, total):
+        calls.append((done, total))
+        return len(calls) < 2
+
+    options = Options(progress=Progress(follow))
+    result = qoc.qoc_pack_memory(data, ctypes.c_size_t(len(data)), ctypes.byref(options), ctypes.byref(packed), ctypes.byref(packed_size))
+    assert qoc.qoc_result_to_string(result) == b'QOC_ERROR_CANCELLED' and len(calls) == 2 and calls[0] == (0, len(data))
     wrong = Options()
     wrong.reserved[29] = 1  # the last byte of the structure
     result = qoc.qoc_pack_memory(data, ctypes.c_size_t(len(data)), ctypes.byref(wrong), ctypes.byref(packed), ctypes.byref(packed_size))

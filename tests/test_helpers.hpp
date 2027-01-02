@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iterator>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -32,7 +33,8 @@ namespace qoc_tests {
 					else { return std::move(*result); }
 			}
 		ADD_FAILURE() << result.error().message();
-			if constexpr (!std::is_void_v<T>) { return T {}; }
+			if constexpr (std::is_default_constructible_v<T>) { return T {}; }
+			else if constexpr (!std::is_void_v<T>) { throw std::runtime_error(result.error().message()); }
 	}
 
 	/// @brief The code of an error, MinNum of nothing when the function succeeded.

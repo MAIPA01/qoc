@@ -80,9 +80,26 @@ TEST_F(disk, unfinished_file_leaves_nothing_behind) {
 	{
 		qd::disk_sink sink(base / "half.qoc", 10);
 		value_of(sink.write(qoc::buffer(35)));
-		EXPECT_TRUE(fs::exists(base / "half.003.qoc"));
+		EXPECT_TRUE(fs::exists(base / "half.003.qoc.unfinished"));
+		EXPECT_FALSE(fs::exists(base / "half.qoc"));
 	}
 	EXPECT_TRUE(fs::is_empty(base));
+}
+
+TEST_F(disk, long_names_and_devices) {
+	const fs::path name = base / (std::string(235, 'a') + ".qoc");
+	qd::disk_sink sink(name);
+	value_of(sink.write(bytes_of("abc")));
+	value_of(sink.finish());
+	EXPECT_EQ(read_file(name), bytes_of("abc"));
+	EXPECT_EQ(std::distance(fs::directory_iterator(base), fs::directory_iterator()), 1);
+	EXPECT_NE(qd::unfinished_name(name).filename(), qd::unfinished_name(base / (std::string(236, 'a') + ".qoc")).filename());
+#ifndef _WIN32
+	qd::disk_sink device("/dev/null");
+	value_of(device.write(bytes_of("abc")));
+	value_of(device.finish());
+	EXPECT_TRUE(fs::is_character_file("/dev/null"));
+#endif
 }
 
 TEST_F(disk, empty_file_is_created) {
@@ -101,10 +118,13 @@ TEST_F(disk, tells_which_file_cannot_be_used) {
 	EXPECT_ERROR(qd::disk_sink(missing).change(0, bytes_of("a")), CannotWrite);
 	EXPECT_ERROR(qd::write_file(missing, bytes_of("a")), CannotWrite);
 	EXPECT_ERROR(qd::create_file(missing, bytes_of("a"), 0, false), CannotWrite);
+	EXPECT_ERROR(qd::disk_sink(base).finish(), CannotWrite); // a folder
 	const auto result = qd::disk_source::open(missing);
 	EXPECT_NE(result.error().message().find("missing/a.qoc"), std::string::npos);
 
 	save_file(base / "a", bytes_of("abc"));
+	EXPECT_ERROR(qd::create_file(base / "a", bytes_of("x"), 0, false), AlreadyExists);
+	EXPECT_EQ(read_file(base / "a"), bytes_of("abc"));
 	qoc::buffer out(2);
 	EXPECT_ERROR(qd::read_from(base / "a", 4, 0, out), FileChanged);
 	EXPECT_ERROR(qd::read_from(base / "a", 3, 2, out), CannotRead);
@@ -130,8 +150,8 @@ TEST_F(disk, file_that_got_shorter_is_an_error) {
 TEST(memory, source_and_sink) {
 	qd::memory_sink sink;
 	value_of(sink.write(bytes_of("hello")));
-	value_of(sink.finish());
 	value_of(sink.change(1, bytes_of("a")));
+	value_of(sink.finish());
 	EXPECT_EQ(sink.written(), 5u);
 	const qd::memory_source source(sink.data);
 	EXPECT_EQ(value_of(source.take(0, 5)), bytes_of("hallo"));

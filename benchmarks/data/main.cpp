@@ -91,7 +91,7 @@ namespace {
 					for (int i = 0; i < 4; ++i) {
 						std::error_code ignored;
 						std::filesystem::remove_all(target, ignored);
-						best = std::min(best, measure(1, [&] { need(archive.extract(target, {}, t)); }));
+						best = std::min(best, measure(1, [&] { need(archive.extract(target, { .threads = t })); }));
 					}
 				row += fmt::format(" {:.0f} |", megabytes / best);
 			}

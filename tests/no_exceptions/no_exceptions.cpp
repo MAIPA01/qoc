@@ -28,6 +28,10 @@ int main() {
 		require(archive.has_value() && archive->find("tests/data/format-1.qoc") != nullptr);
 	}
 	require(!qoc::archive::open("missing.qoc"));
+	qoc::pack_options stopped;
+	stopped.progress = [](auto, auto) { return false; };
+	require(!qoc::pack(std::filesystem::path(QOC_TESTS_DIR), name, stopped));
+	require(qoc::archive::open(name).has_value()); // the earlier result
 	require(!qoc::pack(std::filesystem::path("missing"), name));
 	std::error_code ignored;
 	std::filesystem::remove(name, ignored);
