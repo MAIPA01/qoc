@@ -59,6 +59,8 @@ namespace qoc_cli {
 	  "\n"
 	  "Unpacking:\n"
 	  "  -f, --file PATH        extract only this file or subfolder (may be given several times)\n"
+	  "  -o, --overwrite        replace files that already exist (normally they are an error)\n"
+	  "  -k, --keep             leave files that already exist as they are and unpack only the others\n"
 	  "\n"
 	  "Always:\n"
 	  "  -t, --tasks 4          number of threads (default: all)\n"
@@ -72,7 +74,7 @@ namespace qoc_cli {
 		std::string input, output;
 		qoc::pack_options pack;
 		bool encrypt = false;
-		std::vector<std::string> wanted; // files given with -f, empty = all
+		qoc::extract_options extract;
 	};
 
 	[[nodiscard]] inline qoc::unexpected fail(std::string about) {
@@ -156,10 +158,20 @@ namespace qoc_cli {
 			chosen = filter;
 		}
 
-		// Options that work with every command.
+		void _existing(const qoc::existing_file existing) {
+			qoc::existing_file& chosen = _result.extract.existing;
+				if (chosen != qoc::existing_file::Fail && chosen != existing) {
+					_fail("only one of these can be chosen: --overwrite, --keep");
+				}
+			chosen = existing;
+		}
+
+		// Options that work with every command, or only when unpacking.
 		bool _general(const std::vector<std::string>& args) {
 				if (_is("-t", "--tasks")) { _result.pack.settings.threads = static_cast<unsigned>(_number(args, 1, 1024)); }
-				else if (_is("-f", "--file")) { _result.wanted.push_back(_value(args)); }
+				else if (_is("-f", "--file")) { _result.extract.paths.push_back(_value(args)); }
+				else if (_is("-o", "--overwrite")) { _existing(qoc::existing_file::Overwrite); }
+				else if (_is("-k", "--keep")) { _existing(qoc::existing_file::Skip); }
 				else { return false; }
 			return true;
 		}
@@ -204,10 +216,12 @@ namespace qoc_cli {
 				if (_only_packing && _result.command != command_type::Compress) {
 					return fail("mode, chunk, block, unit, filter, --single, packages and password can only be set when packing");
 				}
-				if (!_result.wanted.empty() && _result.command != command_type::Decompress) {
-					return fail("--file only works when unpacking");
+				if (_result.command != command_type::Decompress &&
+					(!_result.extract.paths.empty() || _result.extract.existing != qoc::existing_file::Fail)) {
+					return fail("--file, --overwrite and --keep only work when unpacking");
 				}
-			_result.input = std::move(names[1]);
+			_result.extract.threads = _result.pack.settings.threads;
+			_result.input			= std::move(names[1]);
 				if (!list) { _result.output = std::move(names[2]); }
 			return std::move(_result);
 		}

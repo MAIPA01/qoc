@@ -12,6 +12,7 @@
 
 #include <qoc_cli/options.hpp>
 #include <qoc_cli/password.hpp>
+#include <qoc_cli/progress.hpp>
 
 #include <fmt/chrono.h>
 #include <fmt/format.h>
@@ -36,12 +37,15 @@ namespace {
 		qoc::expected<std::string> text = chosen.encrypt ? qoc_cli::new_password() : std::string();
 			if (!text) { return qoc::unexpected(text.error()); }
 		const qoc::secret password(std::move(*text));
-		chosen.pack.password = password.text();
+			if (chosen.encrypt) { chosen.pack.password = password.text(); }
 #else
 			if (chosen.encrypt) { return qoc::unexpected(qoc::error { qoc::error_code::NoEncryption }); }
 #endif
+		qoc_cli::progress_line line;
+		chosen.pack.progress = line.function();
 		const qoc::expected<qoc::pack_result> result =
 		  qoc::pack(qoc::to_path(chosen.input), qoc::to_path(chosen.output), chosen.pack);
+		line.clear();
 			if (!result) { return qoc::unexpected(result.error()); }
 			if (result->skipped > 0) { fmt::print("skipped links and special files: {}\n", result->skipped); }
 		const double percent =
@@ -57,9 +61,9 @@ namespace {
 		const std::filesystem::path name = qoc::to_path(chosen.input);
 		const unsigned threads			 = chosen.pack.settings.threads;
 #ifdef QOC_ENABLE_ENCRYPTION
-		const qoc::expected<bool> locked = qoc::archive::is_locked(name);
-			if (!locked) { return qoc::unexpected(locked.error()); }
-			if (*locked) {
+		const qoc::expected<qoc::lock_state> state = qoc::archive::get_lock_state(name);
+			if (!state) { return qoc::unexpected(state.error()); }
+			if (*state == qoc::lock_state::Locked) {
 				qoc::expected<std::string> text = qoc_cli::read_password("Password: ");
 					if (!text) { return qoc::unexpected(text.error()); }
 				const qoc::secret password(std::move(*text));
@@ -69,13 +73,16 @@ namespace {
 		return qoc::archive::open(name, {}, threads);
 	}
 
-	qoc::expected<void> decompress(const options& chosen) {
+	qoc::expected<void> decompress(options chosen) {
 		const qoc::expected<qoc::archive> archive = open(chosen);
 			if (!archive) { return qoc::unexpected(archive.error()); }
-		const qoc::expected<std::size_t> files =
-		  archive->extract(qoc::to_path(chosen.output), chosen.wanted, chosen.pack.settings.threads);
-			if (!files) { return qoc::unexpected(files.error()); }
-			if (archive->is_folder()) { fmt::print("files extracted: {}\n", *files); }
+		qoc_cli::progress_line line;
+		chosen.extract.progress						  = line.function();
+		const qoc::expected<qoc::extract_result> done = archive->extract(qoc::to_path(chosen.output), chosen.extract);
+		line.clear();
+			if (!done) { return qoc::unexpected(done.error()); }
+			if (done->skipped > 0) { fmt::print("files that already existed: {}\n", done->skipped); }
+			if (archive->is_folder()) { fmt::print("files extracted: {}\n", done->files); }
 		return {};
 	}
 
@@ -110,7 +117,7 @@ namespace {
 			case command_type::Help:	   fmt::print("{}", qoc_cli::help); return {};
 			case command_type::Version:	   fmt::print("qoc {}, format version {}\n", QOC_VERSION, qoc::format_version); return {};
 			case command_type::Compress:   return compress(std::move(chosen));
-			case command_type::Decompress: return decompress(chosen);
+			case command_type::Decompress: return decompress(std::move(chosen));
 			case command_type::List:	   return list(chosen);
 			}
 		return {};
