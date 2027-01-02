@@ -1466,19 +1466,22 @@ namespace qoc {
 		// for each, and then joins a piece to the previous chunk if the settings of that chunk are
 		// almost as good for it. A new chunk does not see short repeats from before it, so it only
 		// pays with a clear gain.
-		inline std::vector<data_piece> split_into_chunks(data_view in, const encode_settings& s) {
+		inline std::vector<data_piece> split_into_chunks(data_view in, const encode_settings& s, progress_counter& progress) {
 			const size_t piece_size =
 			  std::min<size_t>(s.chunk, s.mode <= pack_mode::High ? 2u << 20u : 1u << 20u) / border * border;
 			std::vector<data_piece> pieces((in.size() + piece_size - 1) / piece_size);
 			auto data_of = [&](const data_piece& piece) { return in.subspan(piece.start, piece.size); };
 
 			in_parallel(pieces.size(), s.threads, [&](size_t i) {
-				pieces[i].start				 = i * piece_size;
-				pieces[i].size				 = std::min(piece_size, in.size() - pieces[i].start);
+				pieces[i].start = i * piece_size;
+				pieces[i].size	= std::min(piece_size, in.size() - pieces[i].start);
+				progress.add();
+					if (progress.stopped()) { return; }
 				const settings_choice choice = choose_settings(data_of(pieces[i]), s);
 				pieces[i].settings			 = choice.settings;
 				pieces[i].sample_size		 = choice.sample_size;
 			});
+				if (progress.stopped()) { return pieces; }
 				if (s.mode > pack_mode::Fast && !s.filter && !s.force_unit && !pieces.empty()) { keep_repeats(in, pieces, s); }
 
 			encode_settings quick = s;
@@ -1538,7 +1541,8 @@ namespace qoc {
 		// Packs a chain of chunks that lie in `in` one after another and appends them to `out`.
 		//   Each chunk is packed by one thread. A chunk looks for near repeats only in itself, while find_far
 		//   finds the long and distant ones earlier, for the whole chain at once.
-		inline void encode_chain(data_view in, std::span<const data_piece> pieces, const encode_settings& s, buffer& out) {
+		inline void encode_chain(data_view in, std::span<const data_piece> pieces, const encode_settings& s, buffer& out,
+		  progress_counter& progress) {
 			const size_t begin = pieces.front().start;
 			const bool linked  = pieces.size() > 1;
 
@@ -1548,6 +1552,8 @@ namespace qoc {
 			std::vector<data_view> data(pieces.size());
 			std::vector<buffer> rooms(pieces.size());
 			in_parallel(pieces.size(), s.threads, [&](size_t i) {
+				progress.add();
+					if (progress.stopped()) { return; }
 				data[i] = filter_chunk(in.subspan(pieces[i].start, pieces[i].size), pieces[i].settings, rooms[i]);
 					if (!linked) { return; }
 				const auto place = std::span(room).subspan(pieces[i].start - begin, pieces[i].size);
@@ -1594,6 +1600,7 @@ namespace qoc {
 						}
 				}
 			listed.set(i, 1);
+			progress.add();
 			};
 			std::vector<buffer> chunks(pieces.size());
 			const bool search	   = jobs.size() > 1; // a segment does not see distant repeats by itself, even in the same chunk
@@ -1605,6 +1612,7 @@ namespace qoc {
 							for (size_t i = 0; i < pieces.size(); ++i) { listed.set(i, 1); }
 					}
 				});
+					if (progress.stopped()) { return; }
 					if (search && job == 0) {
 						find_far(linked ? data_view(room) : data[0], ends, distant, s.mode == pack_mode::High ? 3 : 2,
 						  list_ready);
@@ -1622,6 +1630,7 @@ namespace qoc {
 				const chunk_segment segment { data[i].subspan(start, end - start), before, distant[i],
 					std::min(known, sizes.past) / c.unit * c.unit, k > 0 };
 				written[i][k] = with_unit(c.unit, [&]<size_t Fixed> { return pack_segment<Fixed>(segment, s, c); });
+				progress.add(end - start);
 					if (--missing[i] > 0) { return; }
 
 				block_writer& all = written[i][0];
@@ -1636,9 +1645,11 @@ namespace qoc {
 		// Every file of a folder in chunks of its own (a chain). No chunk needs data from another file, so to get one
 		// file it is enough to unpack only its chunks.
 		inline std::vector<std::vector<data_piece>> split_into_files(data_view in, const encode_settings& s,
-		  std::span<const std::uint64_t> files) {
+		  std::span<const std::uint64_t> files, progress_counter& progress) {
 			std::vector<std::vector<data_piece>> chains(files.size());
 			in_parallel(chains.size(), s.threads, [&](size_t i) {
+				progress.add();
+					if (progress.stopped()) { return; }
 				const auto start   = static_cast<size_t>(files[i]),
 						   size	   = static_cast<size_t>(i + 1 < files.size() ? files[i + 1] : in.size()) - start;
 				const size_t parts = size == 0 ? 0 : (size - 1) / (s.chunk - border) + 1;
@@ -1652,28 +1663,29 @@ namespace qoc {
 		}
 
 		// Packs data that does not copy from any earlier data. `files` are places in this data.
-		inline buffer encode_block(data_view in, const encode_settings& s, std::span<const std::uint64_t> files) {
+		inline buffer encode_block(data_view in, const encode_settings& s, std::span<const std::uint64_t> files,
+		  progress_counter& progress) {
 			std::vector<buffer> packed;
 				if (!files.empty()) {
-					const auto chains = split_into_files(in, s, files);
+					const auto chains = split_into_files(in, s, files, progress);
 					packed.resize(chains.size());
 					encode_settings one = s;
 					one.threads			= 1;
 					in_parallel(chains.size(), s.threads, [&](size_t i) { // small files: every thread takes one
-						if (chains[i].size() == 1) { encode_chain(in, chains[i], one, packed[i]); }
+						if (chains[i].size() == 1) { encode_chain(in, chains[i], one, packed[i], progress); }
 					});
 						for (size_t i = 0; i < chains.size(); ++i) { // large files: all threads together
-								if (chains[i].size() > 1) { encode_chain(in, chains[i], s, packed[i]); }
+								if (chains[i].size() > 1) { encode_chain(in, chains[i], s, packed[i], progress); }
 						}
 				}
-				else if (const std::vector<data_piece> pieces = split_into_chunks(in, s); s.mode == pack_mode::Fast) {
+				else if (const std::vector<data_piece> pieces = split_into_chunks(in, s, progress); s.mode == pack_mode::Fast) {
 					packed.resize(
 					  pieces.size()
 					); // fast mode does not look for distant repeats, so there every chunk stands alone
 					in_parallel(pieces.size(), s.threads,
-					  [&](size_t i) { encode_chain(in, std::span(pieces).subspan(i, 1), s, packed[i]); });
+					  [&](size_t i) { encode_chain(in, std::span(pieces).subspan(i, 1), s, packed[i], progress); });
 				}
-				else { encode_chain(in, pieces, s, packed.emplace_back()); }
+				else { encode_chain(in, pieces, s, packed.emplace_back(), progress); }
 			buffer out;
 			out.reserve(std::transform_reduce(packed.begin(), packed.end(), size_t { 0 }, std::plus {},
 			  [](const buffer& part) { return part.size(); }));
@@ -1686,7 +1698,8 @@ namespace qoc {
 		//   write(view)       takes the next bytes of the result, returns expected<void>
 		template<class Get, class Write>
 		expected<void> encode_blocks(const std::uint64_t size, const Get& get, encode_settings s, const data_layout& layout,
-		  const Write& write) {
+		  const Write& write, const progress_function& follow = {}) {
+			progress_counter progress(follow, size);
 				if (s.chunk == 0) { s.chunk = default_chunk(s.mode); }
 			const std::uint64_t block = std::clamp<size_t>(s.block, s.chunk, max_block) / border * border;
 			buffer header(magic.begin(), magic.end());
@@ -1704,10 +1717,16 @@ namespace qoc {
 									files.push_back(*file - start);
 								}
 						}
+					progress.add();
+						if (progress.stopped()) { break; }
 					expected<data_view> data = get(start, static_cast<size_t>(end - start));
 						if (!data) { return pass(data); }
-					written = write(data_view(encode_block(*data, s, files)));
+					const buffer packed = encode_block(*data, s, files, progress);
+						if (progress.stopped()) { break; }
+					written = write(data_view(packed));
 				}
+				if (written) { progress.add(); } // so that the last call says that everything is done
+				if (progress.stopped()) { return fail(error_code::Cancelled); }
 			return written;
 		}
 

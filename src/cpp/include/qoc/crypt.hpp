@@ -207,10 +207,10 @@ namespace qoc {
 
 			expected<void> finish() override {
 					if (expected<void> done = _lock(1, true); !done) { return done; }
-					if (expected<void> done = _to->finish(); !done) { return done; }
 				buffer size;
 				put(size, _written, 8);
-				return _to->change(4, size);
+					if (expected<void> done = _to->change(4, size); !done) { return done; }
+				return _to->finish();
 			}
 
 			expected<void> change(std::uint64_t, data_view) override {
@@ -258,6 +258,7 @@ namespace qoc {
 				expected<bool> ends = from.ends_at(encrypted_size(*size));
 					if (!ends) { return pass(ends); }
 					if (!*ends) { return fail(error_code::Damaged, "size of the data"); }
+				source->_password_fits = true;
 				return source;
 			}
 
@@ -321,8 +322,10 @@ namespace qoc {
 							ok = false;
 						}
 				});
-					// We do not know whether the password or the file is wrong, because both cases look the same from outside.
-					if (!ok) { return fail(error_code::WrongPassword); }
+					// Both a wrong password and a changed file look the same, but only until a part has been opened.
+					if (!ok) {
+						return _password_fits ? fail(error_code::Damaged, "encrypted data") : fail(error_code::WrongPassword);
+					}
 				return out;
 			}
 
@@ -331,6 +334,7 @@ namespace qoc {
 			size_t _parts;
 			part_cipher _cipher;
 			unsigned _threads;
+			bool _password_fits = false;	// has any part been opened? Set before other threads can use this object
 			mutable std::mutex _known_lock; // of the two below
 			mutable part_pointer _known;
 			mutable size_t _known_number = 0;

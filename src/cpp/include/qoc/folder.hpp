@@ -42,6 +42,7 @@
 #include <system_error>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -63,6 +64,49 @@ namespace qoc {
 
 		/// @brief Is it a folder?
 		[[nodiscard]] bool is_folder() const noexcept { return path.ends_with('/'); }
+	};
+
+	/// @brief What to do when a file that should be unpacked already exists.
+	/// @ingroup qoc_archive
+	enum class existing_file : std::uint8_t {
+		Fail	  = 0, ///< error_code::AlreadyExists, and nothing is written
+		Skip	  = 1, ///< the file stays as it is, and the others are unpacked
+		Overwrite = 2, ///< the file is replaced; a folder in its place is still an error
+		MinNum	  = Fail,
+		MaxNum	  = Overwrite,
+	};
+
+	/// @brief Name of the choice, "UNKNOWN" for a value that is not defined.
+	/// @ingroup qoc_archive
+	[[nodiscard]] constexpr std::string_view to_string(const existing_file existing) noexcept {
+			switch (existing) {
+			case existing_file::Fail:	   return "Fail";
+			case existing_file::Skip:	   return "Skip";
+			case existing_file::Overwrite: return "Overwrite";
+			}
+		return "UNKNOWN";
+	}
+
+	/// @brief Options of unpacking to the disk. The default ones unpack everything and never overwrite.
+	/// @ingroup qoc_archive
+	struct extract_options {
+		/// @brief Only for a packed folder: paths of files or subfolders to unpack, empty = everything.
+		std::vector<std::string> paths {}; // NOLINT(readability-redundant-member-init)
+		/// @brief What to do when a file already exists.
+		existing_file existing = existing_file::Fail;
+		/// @brief How many threads to use, 0 = as many as the processor has.
+		unsigned threads	   = 0;
+		/// @brief Follows the work and may stop it. Then the files unpacked so far stay on the disk, but none without its end.
+		progress_function progress {}; // NOLINT(readability-redundant-member-init)
+	};
+
+	/// @brief What unpacking to the disk did.
+	/// @ingroup qoc_archive
+	struct extract_result {
+		/// @brief Number of unpacked files.
+		std::size_t files	= 0;
+		/// @brief Number of files left as they were, because they already existed (existing_file::Skip).
+		std::size_t skipped = 0;
 	};
 
 	namespace detail {
@@ -159,7 +203,9 @@ namespace qoc {
 						if (is_folder) { path += '/'; }
 					entries.push_back({ std::move(path), size, to_seconds(time), !is_folder && is_program(item.path()) });
 				}
-				if (error) { return fail_at(error_code::CannotRead, root); }
+				if (error) { // the last thing found is the folder that cannot be opened
+					return fail(error_code::CannotRead, entries.empty() ? to_text(root) : entries.back().path);
+				}
 			// First the folders, then files by extension: similar files lie side by side and pack better.
 			std::ranges::sort(entries, {}, [](const archive_entry& entry) {
 				return std::tuple(!entry.is_folder(), to_path(entry.path).extension(), entry.path);
@@ -265,11 +311,13 @@ namespace qoc {
 			std::uint64_t begin, end;
 		};
 
+		inline constexpr std::uint64_t largest_window = 128u << 20u;
+
 		// Divides the `needed` parts of the data (in order) into windows. A chain of chunks is never divided, because its
 		// end cannot be unpacked without its beginning. Chains with nothing needed are skipped. A window has at most `most`
 		// bytes or one longer chain.
 		inline std::vector<data_window> choose_windows(const packed_file& file, std::span<const data_window> needed,
-		  std::uint64_t most = 128u << 20u) {
+		  std::uint64_t most = largest_window) {
 			std::vector<data_window> windows;
 			std::uint64_t start	  = 0;					  // where the first chain of the last window starts
 			std::uint64_t reached = ~std::uint64_t { 0 }; // and where its last chain ends
@@ -292,6 +340,16 @@ namespace qoc {
 			return windows;
 		}
 
+		// Leaves only the entries for whose numbers keep(i) is true.
+		template<class Keep>
+		void keep_entries(std::vector<archive_entry>& entries, const Keep& keep) {
+			std::vector<archive_entry> left;
+				for (size_t i = 0; i < entries.size(); ++i) {
+						if (keep(i)) { left.push_back(std::move(entries[i])); }
+				}
+			entries = std::move(left);
+		}
+
 		// Leaves only the entries chosen by `wanted`, paths of files or folders.
 		inline expected<void> choose_entries(std::vector<archive_entry>& entries, const std::vector<std::string>& wanted) {
 			std::vector<bool> chosen(entries.size());
@@ -309,33 +367,64 @@ namespace qoc {
 						}
 						if (!found) { return fail(error_code::NotFound, std::move(name)); }
 				}
-			std::vector<archive_entry> left;
-				for (size_t i = 0; i < entries.size(); ++i) {
-						if (chosen[i]) { left.push_back(std::move(entries[i])); }
-				}
-			entries = std::move(left);
+			keep_entries(entries, [&](const size_t i) { return chosen[i]; });
 			return {};
 		}
 
-		// Checks that nothing would be written outside the folder or over an existing file.
-		inline expected<void> check_places(const std::vector<archive_entry>& entries, const fs::path& target) {
+		// Files that already exist and may be replaced. Every other file has to be a new one.
+		using replaced_paths = std::unordered_set<std::string>;
+
+		// Checks that nothing would be written outside the folder. Decides about the files that already exist: finds the ones to
+		// replace, or removes the ones to skip from `entries`.
+		inline expected<replaced_paths> check_places(std::vector<archive_entry>& entries, const fs::path& target,
+		  const existing_file existing) {
+			replaced_paths replaced;
+			std::set<fs::path> places;						  // of the files to replace
 			std::unordered_map<std::string_view, bool> known; // does this folder exist? In a new one there is nothing to check
+			std::vector<bool> skipped(entries.size());
 			std::error_code ignored;
-				for (const archive_entry& entry : entries) {
-						if (!is_safe(entry.path)) { return fail(error_code::UnsafePath, entry.path); }
-						if (entry.is_folder()) { continue; }
-					const std::string_view folder = std::string_view(entry.path).substr(0, entry.path.rfind('/') + 1);
+				for (size_t i = 0; i < entries.size(); ++i) {
+					const std::string& name = entries[i].path;
+						if (!is_safe(name)) { return fail(error_code::UnsafePath, name); }
+						if (entries[i].is_folder()) { continue; }
+					const std::string_view folder = std::string_view(name).substr(0, name.rfind('/') + 1);
 					const auto [found, is_new]	  = known.try_emplace(folder, false);
 						if (is_new) { found->second = fs::exists(target / to_path(folder), ignored); }
 						if (!found->second) { continue; }
-					const fs::path path = target / to_path(entry.path);
-						if (fs::exists(fs::symlink_status(path, ignored))) { return fail_at(error_code::AlreadyExists, path); }
+					const fs::path path		  = target / to_path(name);
+					const fs::file_status old = fs::symlink_status(path, ignored);
+						if (!fs::exists(old)) { continue; }
+						if (existing == existing_file::Skip) {
+							skipped[i] = true;
+							continue;
+						}
+					// Some systems do not tell apart README and readme. One of them must not replace the other.
+					const bool only_one = fs::is_symlink(old) || places.insert(fs::canonical(path, ignored)).second;
+						if (existing == existing_file::Fail || fs::is_directory(old) || !only_one) {
+							return fail_at(error_code::AlreadyExists, path);
+						}
+					replaced.insert(name);
 				}
-			return {};
+				if (existing == existing_file::Skip) {
+					keep_entries(entries, [&](const size_t i) { return !skipped[i]; });
+				}
+			return replaced;
+		}
+
+		// Creates a file, or replaces it if it is one of these.
+		inline expected<void> place_file(const archive_entry& entry, const fs::path& path, const data_view data,
+		  const replaced_paths& replaced, const bool whole = true) {
+				if (replaced.contains(entry.path)) {
+					std::error_code error;
+					fs::remove(path, error);
+						if (error) { return fail_at(error_code::CannotWrite, path); }
+				}
+			return create_file(path, data, entry.time, entry.program, whole);
 		}
 
 		// Creates all folders and empty files.
-		inline expected<void> create_empty(const std::vector<archive_entry>& entries, const fs::path& target) {
+		inline expected<void> create_empty(const std::vector<archive_entry>& entries, const fs::path& target,
+		  const replaced_paths& replaced) {
 			std::set<fs::path> folders;
 				for (const archive_entry& entry : entries) {
 					const fs::path path = target / to_path(entry.path);
@@ -348,8 +437,7 @@ namespace qoc {
 				}
 				for (const archive_entry& entry : entries) {
 						if (entry.is_folder() || entry.size > 0) { continue; }
-						if (expected<void> done = create_file(target / to_path(entry.path), {}, entry.time, entry.program);
-						  !done) {
+						if (expected<void> done = place_file(entry, target / to_path(entry.path), {}, replaced); !done) {
 							return done;
 						}
 				}
@@ -358,11 +446,11 @@ namespace qoc {
 
 		// Writes the part of a file that lies in the window. `data` is the content of the window.
 		inline expected<void> write_part(const archive_entry& entry, const fs::path& path, const data_window& window,
-		  const data_view data) {
+		  const data_view data, const replaced_paths& replaced) {
 			const std::uint64_t from = std::max(window.begin, entry.start), to = std::min(window.end, entry.start + entry.size);
 			const data_view part = data.subspan(static_cast<size_t>(from - window.begin), static_cast<size_t>(to - from));
-				if (part.size() == entry.size) { return create_file(path, part, entry.time, entry.program); }
-			expected<void> done = write_file(path, part, from > entry.start); // a part of a large file
+				if (from == entry.start) { return place_file(entry, path, part, replaced, part.size() == entry.size); }
+			expected<void> done = write_file(path, part, true); // the next part of a large file
 				if (done && to == entry.start + entry.size) {
 						if (entry.program) { make_program(path); }
 					write_time(path, entry.time);
@@ -370,55 +458,80 @@ namespace qoc {
 			return done;
 		}
 
-		// Extracts files to the folder `target` and returns their number. `wanted` holds paths of files or
-		// subfolders; empty means everything. Existing files are not overwritten.
-		inline expected<size_t> extract(const disk_file& archive, std::vector<archive_entry> entries, const fs::path& target,
-		  const std::vector<std::string>& wanted, const unsigned threads = 0) {
-				if (!wanted.empty()) {
-						if (expected<void> done = choose_entries(entries, wanted); !done) { return pass(done); }
+		// Extracts files to the folder `target`.
+		inline expected<extract_result> extract(const disk_file& archive, std::vector<archive_entry> entries,
+		  const fs::path& target, const extract_options& options, const std::uint64_t most = largest_window) {
+				if (!options.paths.empty()) {
+						if (expected<void> done = choose_entries(entries, options.paths); !done) { return pass(done); }
 				}
-				// First we check everything, and only then write anything.
-				if (expected<void> done = check_places(entries, target); !done) { return pass(done); }
+			const auto count_files = [&] {
+				return static_cast<size_t>(std::ranges::count_if(entries,
+				  [](const archive_entry& entry) { return !entry.is_folder(); }));
+			};
+			const size_t all						= count_files();
+			// First we check everything, and only then write anything.
+			const expected<replaced_paths> replaced = check_places(entries, target, options.existing);
+				if (!replaced) { return unexpected(replaced.error()); }
+			const extract_result result { count_files(), all - count_files() };
 
-			const auto files =
-			  static_cast<size_t>(std::ranges::count_if(entries, [](const archive_entry& entry) { return !entry.is_folder(); }));
 			std::vector<archive_entry> full;
 			std::ranges::copy_if(entries, std::back_inserter(full), [](const archive_entry& entry) { return entry.size > 0; });
 			std::vector<data_window> needed;
 			needed.reserve(full.size());
-				for (const archive_entry& entry : full) { needed.push_back({ entry.start, entry.start + entry.size }); }
+			std::uint64_t bytes = 0;
+				for (const archive_entry& entry : full) {
+					needed.push_back({ entry.start, entry.start + entry.size });
+					bytes += entry.size;
+				}
+			progress_counter progress(options.progress, bytes);
+
+			// Which files hold only a part of their data so far? If anything goes wrong, they are removed, because a file without
+			// its end is worse than none.
+			std::vector<char> partial(full.size());
+			bool ok = false;
+			const at_exit clean_up([&] {
+				std::error_code ignored;
+					for (size_t i = 0; !ok && i < full.size(); ++i) {
+							if (partial[i] != 0) { fs::remove(target / to_path(full[i].path), ignored); }
+					}
+			});
 
 			// First all folders and empty files, but only if the first window has been unpacked. Then the rest window by window.
 			bool created = false;
-				for (const data_window& window : choose_windows(archive.file(), needed)) {
+				for (const data_window& window : choose_windows(archive.file(), needed, most)) {
+					progress.add();
+						if (progress.stopped()) { return fail(error_code::Cancelled); }
 					const auto first = std::ranges::partition_point(full,
 					  [&](const archive_entry& entry) { return entry.start + entry.size <= window.begin; });
 					const auto last =
 					  std::ranges::partition_point(full, [&](const archive_entry& entry) { return entry.start < window.end; });
-					bool ok = false;
-					const at_exit clean_up([&] { // a file without its end is worse than none
-						std::error_code ignored;
-							if (!ok && first != last && first->start < window.begin) {
-								fs::remove(target / to_path(first->path), ignored);
-							}
-					});
-					expected<buffer> data = archive.unpack(window.begin, window.end - window.begin, threads);
+					expected<buffer> data = archive.unpack(window.begin, window.end - window.begin, options.threads);
 						if (!data) { return pass(data); }
 						if (!std::exchange(created, true)) {
-								if (expected<void> done = create_empty(entries, target); !done) { return pass(done); }
+								if (expected<void> done = create_empty(entries, target, *replaced); !done) { return pass(done); }
 						}
 					// On many threads, because creating each new file takes the system a while.
-					expected<void> done = try_in_parallel(static_cast<size_t>(last - first), threads, [&](const size_t i) {
-						const archive_entry& entry = first[static_cast<std::ptrdiff_t>(i)];
-						return write_part(entry, target / to_path(entry.path), window, *data);
-					});
+					expected<void> done =
+					  try_in_parallel(static_cast<size_t>(last - first), options.threads, [&](const size_t i) -> expected<void> {
+						  if (progress.stopped()) { return {}; }
+					  const archive_entry& entry = first[static_cast<std::ptrdiff_t>(i)];
+					  const std::uint64_t end	 = entry.start + entry.size;
+					  expected<void> written	 = write_part(entry, target / to_path(entry.path), window, *data, *replaced);
+						  if (written) {
+							  partial[static_cast<size_t>(first - full.begin()) + i] = end > window.end ? 1 : 0;
+							  progress.add(std::min(end, window.end) - std::max(entry.start, window.begin));
+						  }
+					  return written;
+					  });
 						if (!done) { return pass(done); }
-					ok = true;
 				}
 				if (!created) {
-						if (expected<void> done = create_empty(entries, target); !done) { return pass(done); }
+						if (expected<void> done = create_empty(entries, target, *replaced); !done) { return pass(done); }
 				}
-			return files;
+			progress.add(); // so that the last call says that everything is done
+				if (progress.stopped()) { return fail(error_code::Cancelled); }
+			ok = true;
+			return result;
 		}
 
 	} // namespace detail

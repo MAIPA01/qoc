@@ -30,6 +30,7 @@ extern "C" {
 	__declspec(dllimport) int __stdcall SetFileTime(void* file, const ::_FILETIME* created, const ::_FILETIME* read,
 	  const ::_FILETIME* written);
 	__declspec(dllimport) int __stdcall CloseHandle(void* file);
+	__declspec(dllimport) unsigned long __stdcall GetLastError(void);
 }
 // NOLINTEND
 

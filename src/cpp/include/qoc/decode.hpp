@@ -59,6 +59,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <span>
 #include <string_view>
@@ -99,6 +100,12 @@ namespace qoc {
 		MinNum		 = None,
 		MaxNum		 = Parts,
 	};
+
+	/// @brief A function that follows long work: how many bytes are done, and of how many. Return false to stop the work, which then
+	/// ends with error_code::Cancelled. If everything goes well, the last call has done == total.
+	/// @details Only the thread that called qoc calls it, so it may use windows and other objects of that thread. It should be
+	/// quick, because it may be called thousands of times.
+	using progress_function = std::function<bool(std::uint64_t done, std::uint64_t total)>;
 
 	/// @brief Name of the filter, "UNKNOWN" for a value that is not defined.
 	[[nodiscard]] constexpr std::string_view to_string(const filter_type filter) noexcept {
@@ -342,6 +349,31 @@ namespace qoc {
 			});
 			return result;
 		}
+
+		// Counts finished bytes and tells the function of the user about them. Any thread may count, but only the thread that made
+		// this object calls the function.
+		class progress_counter {
+		public:
+			progress_counter(const progress_function& function, const std::uint64_t total)
+				: _function(function ? &function : nullptr), _total(total) {}
+
+			// Call also without new bytes before long work, so that the user can stop it.
+			void add(const std::uint64_t bytes = 0) {
+					if (_function == nullptr) { return; }
+				const std::uint64_t done = _done += bytes;
+					if (std::this_thread::get_id() == _owner && !_stopped && !(*_function)(done, _total)) { _stopped = true; }
+			}
+
+			// After that the results do not matter anymore, so the work that is left is skipped.
+			bool stopped() const { return _stopped; }
+
+		private:
+			const progress_function* _function;
+			std::uint64_t _total;
+			std::thread::id _owner			 = std::this_thread::get_id();
+			std::atomic<std::uint64_t> _done = 0;
+			std::atomic<bool> _stopped		 = false;
+		};
 
 		// Calls a function at the end of a scope, also when an exception leaves it.
 		template<class Function>

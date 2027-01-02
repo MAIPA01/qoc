@@ -47,13 +47,14 @@ namespace qoc {
 		CannotRead		= 14, ///< a file or folder cannot be read
 		CannotWrite		= 15, ///< a file or folder cannot be written
 		FileChanged		= 16, ///< a file changed while it was being packed
-		AlreadyExists	= 17, ///< a file of this name exists and will not be overwritten
+		AlreadyExists	= 17, ///< a file of this name exists, or two files of the archive have the same name on this system
 		PathTooLong		= 18, ///< a path in the packed folder has more than 65000 bytes
 		UnsafePath		= 19, ///< a path in the archive leads outside the chosen folder
 		NotFound		= 20, ///< there is no such file in the archive
 		OutOfRange		= 21, ///< a place outside the data
+		Cancelled		= 22, ///< the function that follows the progress asked to stop
 		MinNum			= InvalidArgument,
-		MaxNum			= OutOfRange,
+		MaxNum			= Cancelled,
 	};
 
 	/// @brief Name of the code, "UNKNOWN" for a value that is not defined.
@@ -78,6 +79,7 @@ namespace qoc {
 			case error_code::UnsafePath:	  return "UnsafePath";
 			case error_code::NotFound:		  return "NotFound";
 			case error_code::OutOfRange:	  return "OutOfRange";
+			case error_code::Cancelled:		  return "Cancelled";
 			}
 		return "UNKNOWN";
 	}
@@ -99,11 +101,12 @@ namespace qoc {
 			case error_code::CannotRead:	  return "cannot read";
 			case error_code::CannotWrite:	  return "cannot write";
 			case error_code::FileChanged:	  return "the file changed while it was being packed";
-			case error_code::AlreadyExists:	  return "the file already exists and will not be overwritten";
+			case error_code::AlreadyExists:	  return "the file already exists";
 			case error_code::PathTooLong:	  return "the path is too long";
 			case error_code::UnsafePath:	  return "unsafe path in the archive";
 			case error_code::NotFound:		  return "not in the archive";
 			case error_code::OutOfRange:	  return "a place outside the data";
+			case error_code::Cancelled:		  return "stopped";
 			}
 		return "unknown error";
 	}

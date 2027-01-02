@@ -18,11 +18,12 @@ module;
 export module qoc;
 
 export namespace qoc {
-	using qoc::archive, qoc::archive_entry, qoc::buffer, qoc::byte_t, qoc::data_view, qoc::decode, qoc::encode,
-	  qoc::encode_settings, qoc::error, qoc::error_code, qoc::expected, qoc::filter_type, qoc::format_version,
-	  qoc::get_error_message, qoc::max_block, qoc::max_chunk, qoc::max_unit, qoc::min_block, qoc::min_chunk, qoc::min_package,
-	  qoc::pack, qoc::pack_mode, qoc::pack_options, qoc::pack_result, qoc::release_thread_memory, qoc::to_path, qoc::to_string,
-	  qoc::to_text, qoc::unexpected;
+	using qoc::archive, qoc::archive_entry, qoc::archive_reader, qoc::buffer, qoc::byte_t, qoc::data_view, qoc::decode,
+	  qoc::encode, qoc::encode_settings, qoc::error, qoc::error_code, qoc::existing_file, qoc::expected, qoc::extract_options,
+	  qoc::extract_result, qoc::filter_type, qoc::format_version, qoc::get_error_message, qoc::lock_state, qoc::max_block,
+	  qoc::max_chunk, qoc::max_unit, qoc::min_block, qoc::min_chunk, qoc::min_package, qoc::pack, qoc::pack_mode,
+	  qoc::pack_options, qoc::pack_result, qoc::progress_function, qoc::release_thread_memory, qoc::to_path, qoc::to_string,
+	  qoc::to_text, qoc::unexpected, qoc::unpack;
 #ifdef QOC_ENABLE_ENCRYPTION
 	using qoc::secret;
 #endif

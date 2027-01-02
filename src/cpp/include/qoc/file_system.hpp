@@ -17,9 +17,11 @@
 #include <qoc/windows.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -133,15 +135,19 @@ namespace qoc {
 #endif
 		}
 
-		// Creates a new file with this content and sets its time and the mark of a program.
+		// Creates a new file with this content and sets its time and the mark of a program. If the file exists, it is an error and
+		// the file does not change, also when another thread has just made it. `whole`: false for the beginning of a larger file,
+		// whose rest write_file adds.
 		inline expected<void> create_file(const fs::path& name, data_view data, const std::int64_t time,
-		  [[maybe_unused]] const bool program) {
+		  [[maybe_unused]] const bool program, const bool whole = true) {
 #ifdef _WIN32
 			// Opening and closing a file takes Windows much longer than writing a small one, also because an antivirus looks
 			// at it each time. So we do everything while the file is open.
-			constexpr unsigned long write_access = 0x4000'0000, create_always = 2, normal_file = 0x80;
-			void* const file = CreateFileW(name.c_str(), write_access, 0, nullptr, create_always, normal_file, nullptr);
-				if (reinterpret_cast<std::intptr_t>(file) == -1) { return fail_at(error_code::CannotWrite, name); }
+			constexpr unsigned long write_access = 0x4000'0000, create_new = 1, normal_file = 0x80, file_exists = 80;
+			void* const file = CreateFileW(name.c_str(), write_access, 0, nullptr, create_new, normal_file, nullptr);
+				if (reinterpret_cast<std::intptr_t>(file) == -1) {
+					return fail_at(GetLastError() == file_exists ? error_code::AlreadyExists : error_code::CannotWrite, name);
+				}
 			bool ok = true;
 				while (ok && !data.empty()) {
 					unsigned long written = 0;
@@ -151,18 +157,32 @@ namespace qoc {
 				}
 			// Windows counts time from the year 1601 in units of 100 ns. A time it cannot store is no reason to stop.
 			constexpr std::int64_t in_second = 10'000'000;
-				if (time > -from_1601 && time < 900'000'000'000) {
+				if (whole && time > -from_1601 && time < 900'000'000'000) {
 					const auto ticks			= static_cast<std::uint64_t>((time + from_1601) * in_second);
 					const unsigned long stamp[] = { static_cast<unsigned long>(ticks & 0xFFFF'FFFFu),
 						static_cast<unsigned long>(ticks >> 32) };
 					SetFileTime(file, nullptr, nullptr, reinterpret_cast<const ::_FILETIME*>(stamp));
 				}
 			ok = CloseHandle(file) != 0 && ok;
-				if (!ok) { return fail_at(error_code::CannotWrite, name); }
 #else
-				if (expected<void> done = write_file(name, data); !done) { return done; }
-				if (program) { make_program(name); }
-			write_time(name, time);
+			// std::ofstream cannot refuse an existing file before C++23
+			std::FILE* const file = std::fopen(name.c_str(), "wbx"); // NOLINT(cppcoreguidelines-owning-memory)
+				if (file == nullptr) {
+					return fail_at(errno == EEXIST ? error_code::AlreadyExists : error_code::CannotWrite, name);
+				}
+			bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), file) == data.size();
+			ok		= std::fclose(file) == 0 && ok; // NOLINT(cppcoreguidelines-owning-memory)
+#endif
+				if (!ok) { // a file without its end is worse than none
+					std::error_code ignored;
+					fs::remove(name, ignored);
+					return fail_at(error_code::CannotWrite, name);
+				}
+#ifndef _WIN32
+				if (whole) {
+						if (program) { make_program(name); }
+					write_time(name, time);
+				}
 #endif
 			return {};
 		}
